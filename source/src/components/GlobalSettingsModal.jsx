@@ -47,6 +47,8 @@ import { useI18n } from '../i18n/LanguageContext';
 import CustomSelect from './CustomSelect';
 import { updaterService } from '../services/updaterService';
 import { customDeviceRegistry } from '../services/customDeviceRegistry';
+// [NEXUS61X 测试版] fork 构建标识：自动更新开关默认值、测试版标识与版本号显示
+import { FORK_TEST_BUILD, BUILD_LABEL, BUILD_VERSION } from '../constants/buildInfo';
 import kutazeAvatar from '../assets/avatar_kutaze.png';
 
 function GithubIcon({ className = "w-4 h-4" }) {
@@ -317,7 +319,8 @@ export default function GlobalSettingsModal({
   const [autoLaunch, setAutoLaunch] = useState(false);
   const [launchMinimizeToTray, setLaunchMinimizeToTray] = useState(false);
   const [closeAction, setCloseAction] = useState('tray'); // 'exit' | 'tray'
-  const [autoUpdate, setAutoUpdate] = useState(true);
+  // [NEXUS61X 测试版] 自动更新初始值：测试版为 false（测试版不检查、也不安装上游软件更新）
+  const [autoUpdate, setAutoUpdate] = useState(!FORK_TEST_BUILD);
   const { t, language, setLanguage, languages } = useI18n();
   const [uiScale, setUiScale] = useState('default');
 
@@ -328,7 +331,8 @@ export default function GlobalSettingsModal({
       if (s.autoLaunch !== undefined) setAutoLaunch(!!s.autoLaunch);
       if (s.launchMinimizeToTray !== undefined) setLaunchMinimizeToTray(!!s.launchMinimizeToTray);
       if (s.closeAction !== undefined) setCloseAction(s.closeAction);
-      if (s.autoUpdate !== undefined) setAutoUpdate(!!s.autoUpdate);
+      // [NEXUS61X 测试版] 忽略历史保存的 autoUpdate=true，测试版开关始终为关
+      if (s.autoUpdate !== undefined && !FORK_TEST_BUILD) setAutoUpdate(!!s.autoUpdate);
     };
 
     if (window.electronAPI?.getAppSettings) {
@@ -680,6 +684,9 @@ export default function GlobalSettingsModal({
           message: '暂未在开发者后台配置有效的驱动客户端更新链接',
           type: 'warning',
         });
+      } else if (res.forkTestBuild) {
+        // [NEXUS61X 测试版] checkBothVersions 跳过了软件本体检查，这不是错误
+        addToast({ message: `${BUILD_LABEL}不检查上游软件更新（外设数据库更新不受影响）`, type: 'info', duration: 3500 });
       } else if (res.appError) {
         addToast({ message: `检查驱动更新失败: ${res.appError}`, type: 'error' });
       } else if (res.isBetaBlockedByNewerOfficial) {
@@ -774,6 +781,9 @@ export default function GlobalSettingsModal({
           message: `检测到可用更新！${res.hasLibUpdate ? '【键盘数据库可更新】' : ''} ${res.hasAppUpdate ? '【驱动客户端有新版】' : ''}`,
           type: 'info',
         });
+      } else if (!res.libError && res.forkTestBuild) {
+        // [NEXUS61X 测试版] 软件本体检查被守卫跳过（appError 只是说明文字），不算"通道未配置"
+        addToast({ message: `外设适配库已是最新；${BUILD_LABEL}不检查上游软件更新`, type: 'success' });
       } else if (!res.libError && !res.appError) {
         addToast({ message: '检测完毕：外设数据库与驱动客户端当前均为最新版本！', type: 'success' });
       } else {
@@ -960,15 +970,22 @@ export default function GlobalSettingsModal({
                     <p className="text-[11px] text-[var(--text-tertiary)] mt-0.5">
                       开启后，新版本更新包将在后台自动准备，准备完成后可一键重启更新
                     </p>
+                    {FORK_TEST_BUILD && (
+                      /* [NEXUS61X 测试版] 测试版标识 + 版本号 + 更新保护说明 */
+                      <p className="text-[11px] text-amber-600 dark:text-amber-400 font-bold mt-1">
+                        {BUILD_LABEL} · v{BUILD_VERSION} · 测试版不检查上游软件更新
+                      </p>
+                    )}
                     <button className="text-[11px] text-[var(--info-color)] font-bold hover:underline mt-1 inline-block cursor-pointer">
                       查看历史版本
                     </button>
                   </div>
-                  <input 
-                    type="checkbox" 
-                    checked={autoUpdate} 
+                  <input
+                    type="checkbox"
+                    checked={FORK_TEST_BUILD ? false : autoUpdate}
+                    disabled={FORK_TEST_BUILD}
                     onChange={(e) => handleSettingChange('autoUpdate', e.target.checked)}
-                    className="w-5 h-5 text-blue-600 rounded-md border-[var(--border-color)] cursor-pointer"
+                    className="w-5 h-5 text-blue-600 rounded-md border-[var(--border-color)] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                   />
                 </div>
 
@@ -1271,7 +1288,15 @@ export default function GlobalSettingsModal({
                       <div className="p-2.5 rounded-lg bg-[var(--bg-secondary)]/70 border border-[var(--border-color)]/70 space-y-1.5 text-xs">
                         <div className="flex items-center justify-between">
                           <span className="text-[var(--text-tertiary)]">当前驱动版本</span>
-                          <span className="font-mono font-bold text-sky-500">v{updaterService.getCurrentAppVersion()}</span>
+                          {/* [NEXUS61X 测试版] 在官方版本号旁追加测试版标识与 fork 版本号 */}
+                          <span className="font-mono font-bold text-sky-500">
+                            v{updaterService.getCurrentAppVersion()}
+                            {FORK_TEST_BUILD && (
+                              <span className="ml-1.5 text-[10px] px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/30">
+                                {BUILD_LABEL} {BUILD_VERSION}
+                              </span>
+                            )}
+                          </span>
                         </div>
                         <div className="flex items-center justify-between">
                           <span className="text-[var(--text-tertiary)]">发行渠道</span>
@@ -1346,7 +1371,13 @@ export default function GlobalSettingsModal({
                       {/* 检测结果与覆盖安装卡片 */}
                       {appCheckResult && isAppConfigured && (
                         <div className="p-2.5 rounded-lg border border-[var(--border-color)] bg-[var(--bg-secondary)] space-y-2">
-                          {appCheckResult.appError ? (
+                          {appCheckResult.forkTestBuild ? (
+                            /* [NEXUS61X 测试版] 软件本体检查已被守卫跳过：按中性提示展示，而不是红色「检测异常」 */
+                            <div className="flex items-center space-x-2 text-xs text-amber-600 dark:text-amber-400 font-bold">
+                              <Info className="w-4 h-4 shrink-0" />
+                              <span>{BUILD_LABEL}不检查上游软件更新（外设数据库更新不受影响）</span>
+                            </div>
+                          ) : appCheckResult.appError ? (
                             <div className="flex items-center space-x-2 text-xs text-rose-500">
                               <AlertTriangle className="w-4 h-4 shrink-0" />
                               <span>驱动检测异常: {appCheckResult.appError}</span>
@@ -1466,6 +1497,8 @@ export default function GlobalSettingsModal({
                         <span>{isCheckingApp ? '正在查询版本...' : (updateChannel === 'beta' ? '检查并更新 Beta 测试客户端' : '检查并更新驱动客户端')}</span>
                       </button>
 
+                      {/* [NEXUS61X 测试版] 测试版不引导用户去上游发行版下载安装包 */}
+                      {!FORK_TEST_BUILD && (
                       <button
                         type="button"
                         onClick={() => openExternal('https://gitee.com/Kutaze/astra-flux-hub/releases', 'Gitee Releases 发行版')}
@@ -1474,6 +1507,7 @@ export default function GlobalSettingsModal({
                         <ExternalLink className="w-3.5 h-3.5 text-[var(--text-tertiary)]" />
                         <span>打开发行版下载页 (Gitee Releases)</span>
                       </button>
+                      )}
                     </div>
                   </div>
 

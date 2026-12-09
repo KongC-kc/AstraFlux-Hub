@@ -9,6 +9,9 @@
 
 import { customDeviceRegistry } from './customDeviceRegistry.js';
 import JSZip from 'jszip';
+// [NEXUS61X 测试版] fork 构建标识：为 true 时跳过「软件本体更新」检查，
+// 并禁止一切上游安装包的下载/安装入口（外设数据库更新不受影响）。
+import { FORK_TEST_BUILD } from '../constants/buildInfo.js';
 
 const UPDATER_SETTINGS_KEY = 'SPARKLINK_OTA_UPDATER_SETTINGS_V2';
 
@@ -410,6 +413,8 @@ class UpdaterService {
       appFileSize: null,
       appForceUpdate: false,
       appError: null,
+      // fork 测试版标记：为 true 表示上面的 hasAppUpdate/appDownloadUrl 已被守卫置空
+      forkTestBuild: FORK_TEST_BUILD,
 
       rawDbData: null,
       rawManifest: null,
@@ -459,6 +464,16 @@ class UpdaterService {
     // ----------------------------------------------------
     // 2. 独立检查【驱动软件客户端更新】(专属于 software/ 目录或 Gitee 发行版)
     // ----------------------------------------------------
+    // [NEXUS61X 测试版守卫] 上游安装包会覆盖掉本 fork 的全部改动，所以测试版
+    // 不请求任何 software/ 清单、不拼装 Gitee/GitHub 发行版直链，也不走下面的
+    // 兜底回退与「默认保底下载链接」。只保留上面第 1 段的外设数据库更新检查。
+    if (FORK_TEST_BUILD) {
+      result.hasAppUpdate = false;
+      result.appDownloadUrl = null;
+      result.appError = 'NEXUS61X 测试版不检查上游软件更新（测试版禁止被上游安装包覆盖）';
+      return result;
+    }
+
     const channel = this.getUpdateChannel();
     const targetAppUrl = appUrl || (channel === 'beta' ? DEFAULT_BETA_APP_URL : DEFAULT_APP_URL);
     let appCheckedSuccess = false;
@@ -643,7 +658,17 @@ class UpdaterService {
   }
 
   // 4. 执行【驱动软件本体在线更新】(直接下载新版安装包并启动覆盖安装)
+  // 入口汇总（测试版下全部经由本方法的守卫拦下）：
+  //   - installAppUpdate(manifest)            → 本方法
+  //   - GlobalSettingsModal「一键覆盖安装」     → 本方法
+  //   - DevLabModal「在线更新驱动」             → 本方法
+  //   - checkForUpdates()/checkBothVersions()  → 测试版下 hasAppUpdate=false、appDownloadUrl=null
   async performOnlineAppUpdate(customAppUrl = null, onProgress = null) {
+    // [NEXUS61X 测试版守卫] 测试版绝不下载/安装上游安装包
+    if (FORK_TEST_BUILD) {
+      throw new Error('NEXUS61X 测试版不提供上游软件更新：请勿用上游安装包覆盖本测试版');
+    }
+
     let finalDownloadUrl = (customAppUrl || this.getAppUpdateUrl()).trim();
 
     if (!finalDownloadUrl || finalDownloadUrl.includes('your_account')) {

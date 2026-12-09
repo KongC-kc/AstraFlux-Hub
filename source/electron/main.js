@@ -2,14 +2,41 @@ const { app, BrowserWindow, ipcMain, Tray, Menu, nativeImage } = require('electr
 const path = require('path');
 const fs = require('fs');
 
+// ===================== [NEXUS61X 测试版] 构建口味识别 =====================
+// 只读 app 目录（electron/ 的上一级，开发态与便携版 resources/app/ 均如此）下 package.json 的 buildFlavor。
+// 仅当它恰好是 'nexus61x-test' 时启用下方的测试版隔离；其它任何值（含缺省、读取失败）都
+// 保持官方版原有行为。必须位于 setName / setPath('userData') / migrateOldUserData() /
+// requestSingleInstanceLock() / setAppUserModelId() 之前，隔离才会生效。
+const readBuildFlavor = () => {
+  try {
+    const pkgPath = path.join(__dirname, '..', 'package.json');
+    if (!fs.existsSync(pkgPath)) return '';
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
+    return typeof pkg.buildFlavor === 'string' ? pkg.buildFlavor : '';
+  } catch (e) {
+    return '';
+  }
+};
+const FORK_TEST_BUILD = readBuildFlavor() === 'nexus61x-test';
+
 // 规范统一主程序名称与用户数据存储目录 (统一更名为 AstraFlux-HUB)
-const APP_NAME = 'AstraFlux-HUB';
+// [NEXUS61X 测试版] 独立名称：userData/日志落到 %APPDATA%\AstraFlux-HUB-NEXUS61X，不与已安装的
+// 官方版共享设置；Electron 的单实例锁以 userData 目录为键，因此也不会与官方版互相排斥。
+const APP_NAME = FORK_TEST_BUILD ? 'AstraFlux-HUB-NEXUS61X' : 'AstraFlux-HUB';
 app.name = APP_NAME;
 if (typeof app.setName === 'function') {
   app.setName(APP_NAME);
 }
 try {
-  const customUserData = path.join(app.getPath('appData'), APP_NAME);
+  let customUserData = path.join(app.getPath('appData'), APP_NAME);
+  // [NEXUS61X 测试版] 额外支持 --user-data-dir=<dir> 指定独立的 userData 目录（冒烟测试/多开隔离用）。
+  // 官方版不解析此参数，行为不变。app.setPath 要求目录已存在，故先创建。
+  const cliUserDataDir = FORK_TEST_BUILD ? (app.commandLine.getSwitchValue('user-data-dir') || '').trim() : '';
+  if (cliUserDataDir) {
+    const dir = path.resolve(cliUserDataDir);
+    fs.mkdirSync(dir, { recursive: true });
+    customUserData = dir;
+  }
   app.setPath('userData', customUserData);
 } catch (e) {}
 
@@ -60,7 +87,11 @@ const migrateOldUserData = () => {
     }
   } catch (e) {}
 };
-migrateOldUserData();
+// [NEXUS61X 测试版] 不执行旧目录迁移：既不把官方版的设置/数据库复制进测试版，
+// 也不能去删除用户机器上的旧目录 (sparklink-playjoy-hub / sparklink-hub)。
+if (!FORK_TEST_BUILD) {
+  migrateOldUserData();
+}
 
 const logger = require('./logger');
 
@@ -74,6 +105,7 @@ app.commandLine.appendSwitch('enable-gpu-rasterization');
 app.commandLine.appendSwitch('high-dpi-support', '1');
 
 // 单实例锁：确保整台电脑只允许打开一个星闪 HUB 驱动实例
+// （[NEXUS61X 测试版] 锁以 userData 目录为键，测试版的 userData 已在上方隔离，故不与官方版互斥）
 const gotTheLock = app.requestSingleInstanceLock();
 
 if (!gotTheLock) {
@@ -84,7 +116,8 @@ if (!gotTheLock) {
 
 // 设置 Windows 任务栏应用专属标识符，确保任务栏图标与分组正确绑定
 if (process.platform === 'win32') {
-  app.setAppUserModelId('com.astraflux.hub');
+  // [NEXUS61X 测试版] 独立的任务栏标识，避免与官方版归为同一组
+  app.setAppUserModelId(FORK_TEST_BUILD ? 'com.astraflux.hub.nexus61x' : 'com.astraflux.hub');
 }
 
 let mainWindow = null;
@@ -98,10 +131,12 @@ const getSettingsFilePath = () => {
 };
 
 const defaultSettings = {
-  autoLaunch: true,
+  // [NEXUS61X 测试版] 便携测试版默认不注册开机自启、不检查自动更新（官方版默认值保持 true 不变）。
+  // 注意：渲染层任一常规设置变更都会按当前值重新 applyAutoLaunch()，所以 autoLaunch 也必须默认 false。
+  autoLaunch: !FORK_TEST_BUILD,
   launchMinimizeToTray: false,
   closeAction: 'tray', // 'exit' | 'tray'
-  autoUpdate: true,
+  autoUpdate: !FORK_TEST_BUILD,
 };
 
 const loadSettings = () => {
@@ -196,7 +231,8 @@ function createTray() {
     }
 
     tray = new Tray(trayIcon);
-    tray.setToolTip('AstraFlux-HUB (星流驱动)');
+    // [NEXUS61X 测试版] 托盘提示追加测试版标识
+    tray.setToolTip(FORK_TEST_BUILD ? 'AstraFlux-HUB (星流驱动) · NEXUS61X 测试版' : 'AstraFlux-HUB (星流驱动)');
 
   // 动态更新托盘菜单：根据当前真实已连接的兼容外设动态呈现
   let currentTrayDevices = [];
@@ -595,10 +631,12 @@ function createWindow() {
       }
 
       // 如果是导入持久化，写入物理磁盘
+      // [NEXUS61X 测试版] 第三个目录原本硬编码官方版的 %APPDATA%\AstraFlux-HUB，测试版不得覆写官方版数据，
+      // 改为跟随 APP_NAME（官方版 APP_NAME 仍为 'AstraFlux-HUB'，行为不变）。
       const targetDirs = [
         app.getPath('userData'),
         path.dirname(process.execPath),
-        path.join(process.env.APPDATA || '', 'AstraFlux-HUB'),
+        path.join(process.env.APPDATA || '', APP_NAME),
       ];
 
       targetDirs.forEach((dir) => {
@@ -803,6 +841,11 @@ pause >nul
   });
 
   ipcMain.handle('download-and-install-app', async (event, downloadUrl) => {
+    // [NEXUS61X 测试版守卫] 主进程侧兜底：即使渲染层的守卫被绕过，测试版也绝不下载/启动上游安装包。
+    if (FORK_TEST_BUILD) {
+      logger.warn('OTA', `测试版已拒绝下载/安装上游软件更新: ${downloadUrl}`);
+      return { success: false, error: 'NEXUS61X 测试版禁止安装上游软件更新' };
+    }
     const https = require('https');
     const http = require('http');
     const { spawn } = require('child_process');
