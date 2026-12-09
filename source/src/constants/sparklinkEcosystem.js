@@ -798,6 +798,31 @@ export const FEATURED_ECOSYSTEM_PRODUCTS = [
     features: ['万能强制载入', '协议全放开', '全按键自适应', '支持任意VID:PID绑定', '0.001mm RT'],
     profileId: 'GENERIC_KEYBOARD',
   },
+
+  // ══════════════════════════════════════════════════════════
+  // ── 6. Nexus 官方 NEXUS61X（官方网页驱动精确身份 VID:PID 0x1CA6:0x6A07）──
+  //     只写官方公开前端可证实的身份/配列/SOCD V2 固件门槛；回报率等参数待真机读回，先给保守值。
+  // ══════════════════════════════════════════════════════════
+  {
+    id: 'nexus_61x',
+    name: 'Nexus 61X 磁轴键盘',
+    brand: 'Nexus',
+    model: 'Nexus61X',
+    scheme: 'Nexus 官方网页驱动 (Aetheris)',
+    category: 'magnetic_60_68',
+    layout: '61keys',
+    layoutName: 'NEXUS61X 61 键配列 (FN1)',
+    // 真机读回支持档位前的保守值（内置档案 NEXUS61X 在读回前仅开放 1000Hz）
+    pollingRate: '1000Hz (真机读回前保守值)',
+    maxPollingRate: 1000,
+    vid: '0x1CA6',
+    pid: '0x6A07',
+    numericVid: 0x1ca6,
+    numericPid: 0x6a07,
+    description: 'Nexus 官方网页驱动精确识别 VID:PID 0x1CA6:0x6A07 · 官方 61 键配列 14/14/13/12/8（底行 Ctrl/Win/Alt/Space/Alt/Menu/Ctrl/FN1）· SOCD V2 需固件 ≥ 0.0.6.0 · 矩阵坐标与回报率档位以真机读回为准',
+    features: ['官方 61 键配列 (FN1)', 'SOCD V2 (固件 ≥ 0.0.6.0)', 'WebHID 官方网页驱动'],
+    profileId: 'NEXUS61X',
+  },
 ];
 
 const existingKeys = new Set(

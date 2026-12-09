@@ -13,9 +13,36 @@ import {
   isSupportedSparklinkDevice,
 } from '../constants/deviceProfiles';
 import { customDeviceRegistry } from './customDeviceRegistry';
+// NEXUS61X 精确身份（VID:PID 0x1CA6:0x6A07 或官方精确型号名），用于设备列表排序与 autoConnect 候选优先级
+import { isNexus61XDevice } from '../constants/nexus61x.mjs';
+// 只读防护（纯逻辑，不依赖 SDK）：显式写方法清单 + 守卫安装 + 只读开关取值 + 连接诊断 + 会话令牌
+import {
+  DIAGNOSTICS_LOG_PREFIX,
+  READ_ONLY_STORAGE_KEY,
+  assertWritable as assertWritableOrThrow,
+  buildDiagnostics,
+  cloneDiagnostics,
+  createConnectionToken,
+  deviceIdentity,
+  enrichDiagnostics,
+  formatDiagnosticsLine,
+  getBlockedWrites,
+  installReadOnlyGuard,
+  isCurrentConnectionToken,
+  maskDeviceInfo,
+  parseReadOnlyFlag,
+  resolveInitialReadOnly,
+} from './readOnlyGuard.mjs';
+// fork 构建标识：NEXUS61X 测试版（FORK_TEST_BUILD === true）首次接触默认只读；官方口味默认关闭，行为不变
+import { FORK_TEST_BUILD } from '../constants/buildInfo.js';
 
 // 已知型号识别关键词（按优先级，越靠前越优先被自动选中）
+// 注意：关键词只决定「设备列表排序 / autoConnect 候选」的优先级；真正挂到设备上的档案由
+// analyzeDeviceCapabilities 的精确身份分支决定（见 deviceProfiles.js）。
 const MODEL_KEYWORDS = [
+  // NEXUS61X 必须排在通用 '61' 之前："Nexus 61X" / "Nexus61X" 含 "61"，否则会先命中 '61' 被当成 AE61 Pro
+  { keyword: 'NEXUS61X', profile: 'NEXUS61X' },
+  { keyword: '61X', profile: 'NEXUS61X' },
   { keyword: 'ES68', profile: 'ES68' },
   { keyword: 'AE64', profile: 'AE64_MAX' },
   { keyword: 'AE61', profile: 'AE61_PRO' },
@@ -115,7 +142,10 @@ export function normalizeDeviceList(rawList = [], allowAll = false, activeDevice
         productId: d.productId,
         productName: rawName,
       });
-      const priority = MODEL_KEYWORDS.findIndex(({ keyword }) =>
+      // 精确身份（NEXUS61X：VID:PID 0x1CA6:0x6A07 或官方精确型号名）排在一切关键词之前；
+      // 关键词优先级仅用于其余已知型号
+      const isNexus61X = isNexus61XDevice({ vendorId: d.vendorId, productId: d.productId, productName: rawName });
+      const keywordPriority = MODEL_KEYWORDS.findIndex(({ keyword }) =>
         rawName.toUpperCase().includes(keyword)
       );
       const isOfficial = isOfficialSparklinkDevice(d.vendorId, d.productId);
@@ -143,7 +173,7 @@ export function normalizeDeviceList(rawList = [], allowAll = false, activeDevice
         interfaceCount: d.collections?.length || 0,
         opened: !!d.opened,
         connected: isConnected,
-        _sortWeight: priority < 0 ? MODEL_KEYWORDS.length : priority,
+        _sortWeight: isNexus61X ? -1 : (keywordPriority < 0 ? MODEL_KEYWORDS.length : keywordPriority),
       };
     })
     .sort((a, b) => a._sortWeight - b._sortWeight || a.displayName.localeCompare(b.displayName))
@@ -166,18 +196,84 @@ function identifyProfile(descriptor = {}) {
   return 'GENERIC_KEYBOARD';
 }
 
+// 安全读取 localStorage（非浏览器环境 / 隐私模式禁止访问时返回 null，不抛错）
+function readLocalStorage() {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    return localStorage;
+  } catch (e) {
+    return null;
+  }
+}
+
+// HIDDevice 的日志摘要：只含名称 / VID:PID / 是否已打开 / usagePage。console 展开原始 HIDDevice 对象会把
+// serialNumber（出厂 SN 原文）暴露到控制台与日志，故一律只打印摘要。
+function summarizeHidDevice(d) {
+  if (!d) return null;
+  return {
+    name: String(d.productName || '').replace(/\0/g, '').trim(),
+    vid: '0x' + (d.vendorId || 0).toString(16).toUpperCase(),
+    pid: '0x' + (d.productId || 0).toString(16).toUpperCase(),
+    opened: !!d.opened,
+    usagePages: (d.collections || []).map((c) => c?.usagePage).filter((p) => p !== undefined),
+  };
+}
+
+// switchDevice 的入参既可能是 normalizeDeviceList 的条目（内含 hidDevice / profile），也可能是原始 HIDDevice：
+// 只记录身份与档案 id，不展开对象（条目里的 hidDevice.serialNumber 是 SN 原文）
+function summarizeTargetDevice(targetDevice) {
+  if (!targetDevice) return null;
+  const hid = targetDevice.hidDevice || targetDevice;
+  const summary = summarizeHidDevice(hid);
+  return {
+    id: targetDevice.id ?? null,
+    displayName: targetDevice.displayName || summary.name || null,
+    vid: summary.vid,
+    pid: summary.pid,
+    profile: targetDevice.profile?.id ?? null,
+  };
+}
+
+// 诊断日志：对象形式给浏览器控制台（可展开），另加一行单行 JSON 给 Electron 日志文件——
+// 主进程 console-message 只给文本，`console.log(prefix, 对象)` 落到 app.log 里是 `[object Object]`。
+// 两行共用 [SparkLink HID][诊断] 前缀，便于过滤；JSON 行由 formatDiagnosticsLine 保证不含 SN 原文且体积可控。
+function logDiagnostics(label, diagnostics) {
+  if (label) {
+    console.log(DIAGNOSTICS_LOG_PREFIX, label, diagnostics);
+    console.log(DIAGNOSTICS_LOG_PREFIX, label, formatDiagnosticsLine(diagnostics));
+  } else {
+    console.log(DIAGNOSTICS_LOG_PREFIX, diagnostics);
+    console.log(DIAGNOSTICS_LOG_PREFIX, formatDiagnosticsLine(diagnostics));
+  }
+}
+
 class KeyboardService {
   constructor() {
     this.sdk = null;
     this.device = null;
     this.connected = false;
     this.deviceInfo = null;
+    // 只读模式（首次接触排查用）：URL 参数 ?readonly=1|true|0|false 优先，其次 localStorage，
+    // 都没有时取测试版默认值——NEXUS61X 测试版默认开启（FORK_TEST_BUILD），官方口味默认关闭
+    this.readOnly = resolveInitialReadOnly({
+      search: typeof location !== 'undefined' ? location.search : '',
+      storage: readLocalStorage(),
+      defaultReadOnly: FORK_TEST_BUILD,
+    });
+    // 最近一次连接的结构化诊断对象（SN 已打码）；尚未连接过设备时为 null
+    this.lastDiagnostics = null;
+    // 连接序号与当前会话令牌：每次成功握手 +1 并生成一个新令牌对象；autoConnect 的后台回读闭包
+    // 只凭「令牌仍是当前这个」判断自己还属于当前连接，失效后不得再写 this.deviceInfo / deviceProfile / 诊断快照
+    this._connectionSeq = 0;
+    this._connectionToken = null;
     this.deviceProfile = analyzeDeviceCapabilities({
       vendorId: DV63_CONFIG.vendorId,
       productId: DV63_CONFIG.productId,
       productName: 'VICTKONG DV63'
     });
     this.listeners = new Set();
+    // 安装只读守卫：包装 WRITE_METHOD_NAMES 清单内的全部写方法，实例创建后即生效
+    installReadOnlyGuard(this);
   }
 
   // 初始化 SDK 实例 (注册官方全量 637 个 VID:PID 描述符，覆盖 20 家厂商全部星闪方案外设)
@@ -268,8 +364,64 @@ class KeyboardService {
         deviceFeatures: this.deviceFeatures,
         deviceProtocol: this.deviceProtocol,
         deviceList: this.discoveredDevices || [],
+        readOnly: this.readOnly === true,
       })
     );
+  }
+
+  // ---------- 只读模式（首次接触排查用） ----------
+  // 开启后 readOnlyGuard.WRITE_METHOD_NAMES 清单内的写方法在服务层直接拒绝（不调用 SDK，仅保留回读）。
+  // 同步方法：持久化到 localStorage，广播一次状态变化（state.readOnly），返回生效值。
+  // flag 接受布尔值；字符串按 '1' / 'true' / '0' / 'false' 解析，其它值按真值处理。
+  setReadOnly(flag) {
+    this.readOnly = typeof flag === 'string' ? (parseReadOnlyFlag(flag) ?? false) : Boolean(flag);
+    try {
+      const storage = readLocalStorage();
+      if (storage) storage.setItem(READ_ONLY_STORAGE_KEY, this.readOnly ? '1' : '0');
+    } catch (e) {
+      // localStorage 不可写时仅保留内存状态
+    }
+    this.emitChange();
+    return this.readOnly;
+  }
+
+  // 供绕过 service 方法直接写设备的模块（如走 sdk.sendCustomProtocol 的 SOCD V2 面板）调用的契约：
+  // 只读时抛出 [ReadOnly] 错误，否则返回 true。
+  assertWritable() {
+    assertWritableOrThrow(this.readOnly);
+    return true;
+  }
+
+  // 最近一次连接诊断的脱敏副本（SN 打码，附本次会话被拦截的写入次数）；尚未连接过设备时返回 null
+  getDiagnostics() {
+    const copy = cloneDiagnostics(this.lastDiagnostics);
+    if (copy) copy.blockedWrites = getBlockedWrites(this);
+    return copy;
+  }
+
+  // 构造并输出一条结构化连接诊断（[SparkLink HID][诊断] 前缀，单次 console.log），存入 this.lastDiagnostics。
+  // 同时生成新的会话令牌（连接序号 + 设备身份 + 句柄 id）：后台回读闭包只凭这个令牌判断自己是否仍属于当前连接。
+  _recordDiagnostics(device) {
+    this._connectionSeq += 1;
+    this._connectionToken = createConnectionToken(this._connectionSeq, device);
+    this.lastDiagnostics = buildDiagnostics({
+      device,
+      profile: this.deviceProfile,
+      readOnly: this.readOnly,
+      serialNumber: device?.serialNumber ?? this.deviceInfo?.sn,
+      connectionSeq: this._connectionSeq,
+    });
+    logDiagnostics('连接', this.lastDiagnostics);
+    return this.lastDiagnostics;
+  }
+
+  // 后台回读闭包用：令牌是否仍是当前会话（同一引用 + 仍处于连接状态 + 已连接句柄身份一致）。
+  // 只读内存状态，不触达设备。
+  _isCurrentConnection(token) {
+    return isCurrentConnectionToken(token, this._connectionToken, {
+      connected: this.connected,
+      device: this.device,
+    });
   }
 
   // 枚举所有已授权的官方星闪外设与自定义PCB (主页多设备平铺或添加设备弹窗用)
@@ -372,7 +524,8 @@ class KeyboardService {
         }
       }
       this.discoveredDevices = devices || [];
-      console.log('[SparkLink HID] 扫描到的设备列表:', devices);
+      // 只打印摘要：原始 HIDDevice 对象带 serialNumber（SN 原文），不得整体打进控制台 / 日志
+      console.log('[SparkLink HID] 扫描到的设备列表:', (devices || []).map(summarizeHidDevice));
 
       if (!devices || devices.length === 0) {
         console.log('[SparkLink HID] 当前未检测到已授权的 WebHID 外设');
@@ -403,6 +556,21 @@ class KeyboardService {
               d.productName === preferredDevice.productName &&
               d.vendorId === preferredDevice.vendorId
           );
+      }
+
+      // 0.5) NEXUS61X 精确身份优先于型号关键词 / 官方库 / 动态设备库：
+      //      先精确 VID:PID (0x1CA6:0x6A07)，再官方精确型号名 (nexus61x / 61x)。
+      //      否则 "Nexus 61X" 会在下一步被通用关键词 '61' 按候选顺序与其它 61/60 键盘混选。
+      if (!targetDevice) {
+        const byExactVidPid = (list) =>
+          list.find((d) => isNexus61XDevice({ vendorId: d.vendorId, productId: d.productId }));
+        const byExactModel = (list) => list.find((d) => isNexus61XDevice(d));
+        targetDevice =
+          byExactVidPid(candidates) ||
+          byExactVidPid(devices) ||
+          byExactModel(candidates) ||
+          byExactModel(devices) ||
+          null;
       }
 
       // 1) 优先匹配知名型号关键词 (ES68, AE64, DV63 等)
@@ -518,6 +686,12 @@ class KeyboardService {
           productName: chipUsbName || targetDevice.productName || '',
         });
 
+        // 结构化连接诊断（VID/PID 十六进制、productName、collections 的 usagePage/usage、档案、只读状态；SN 打码）
+        // appVersion / 矩阵键数由下方后台回读完成后补全并再输出一条「回读完成」。
+        // 令牌与快照引用在此刻捕获：后台回读只允许补全这一次连接的快照。
+        const diagnostics = this._recordDiagnostics(this.device);
+        const connectionToken = this._connectionToken;
+
         // 关键性能优化：握手成功后立即广播已连接状态，实现 0 毫秒感知即刻点亮 UI
         this.emitChange();
 
@@ -535,6 +709,29 @@ class KeyboardService {
 
         // 异步后台静默回读芯片参数、功能特性与协议，不阻塞前台连接状态
         (async () => {
+          // 会话校验：回读期间用户可能拔出键盘或切到另一台设备。每次 await 之后都要确认「仍是同一次连接」
+          // （令牌同一引用 + 仍连接 + 句柄身份一致），一旦失效立即放弃：既不再向（可能已经换成的）新设备发旧会话的查询，
+          // 也绝不把旧设备回读到的 appVersion / 矩阵 / 档案贴到 this.deviceInfo / this.deviceProfile / 新设备的诊断快照上。
+          const stale = (stage) => {
+            if (this._isCurrentConnection(connectionToken)) return false;
+            // 载荷用单行 JSON：Electron console-message 只给文本，对象会变成 [object Object]
+            console.debug(
+              DIAGNOSTICS_LOG_PREFIX,
+              '后台回读放弃：连接已断开或已切换到其它设备',
+              formatDiagnosticsLine({
+                stage,
+                snapshot: { connectionSeq: connectionToken.seq, device: connectionToken.identity },
+                current: { connected: this.connected, device: deviceIdentity(this.device) },
+              }),
+            );
+            // 快照仍是当前这份（设备被拔出、没有新设备接上）时标记为「已放弃」，避免永远显示 pending；
+            // 已切换到其它设备时 this.lastDiagnostics 已是新设备的快照，不得触碰
+            if (this.lastDiagnostics === diagnostics) {
+              enrichDiagnostics(diagnostics, { readback: 'abandoned', readbackStage: stage });
+            }
+            return true;
+          };
+
           try {
             // 1. 获取硬件参数与出厂 SN 码 (调用 SDK 官方 getDevicesInfo，适用于所有星闪键盘)
             const info = await safeQuery(async () => {
@@ -545,6 +742,7 @@ class KeyboardService {
               }
               return null;
             }, 1200);
+            if (stale('getDevicesInfo')) return;
 
             if (info) {
               this.deviceInfo = {
@@ -555,7 +753,8 @@ class KeyboardService {
                 productName: chipUsbName || info.name || '',
                 sn: info.sn || targetDevice.serialNumber || '',
               };
-              console.log('[SparkLink HID] 成功读取键盘硬件芯片参数与出厂 SN 码:', this.deviceInfo);
+              // 日志只输出脱敏副本（sn 打码）；this.deviceInfo 本身保留原值供硬件参数页等既有逻辑使用
+              console.log('[SparkLink HID] 成功读取键盘硬件芯片参数与出厂 SN 码 (SN 已打码):', maskDeviceInfo(this.deviceInfo));
             }
 
             // 2. 读取硬件功能特性 (轴体/磁轴/连接方式/灯光等)
@@ -565,6 +764,7 @@ class KeyboardService {
               }
               return null;
             }, 800);
+            if (stale('getDeviceFeature')) return;
             if (features) {
               this.deviceFeatures = features;
               console.log('[SparkLink HID] 成功读取键盘硬件特性:', this.deviceFeatures);
@@ -577,6 +777,7 @@ class KeyboardService {
               }
               return null;
             }, 800);
+            if (stale('getDeviceProtocol')) return;
             if (protocol) {
               this.deviceProtocol = protocol;
             }
@@ -588,6 +789,7 @@ class KeyboardService {
               }
               return null;
             }, 800);
+            if (stale('getRateOfReturnList')) return;
             let sdkRates = null;
             if (rateRes && Array.isArray(rateRes.list)) {
               sdkRates = rateRes.list;
@@ -597,6 +799,7 @@ class KeyboardService {
             const hwAxisRes = await safeQuery(async () => {
               return await this.getAxisList();
             }, 800);
+            if (stale('getAxisList')) return;
             if (hwAxisRes) {
               this.hardwareAxisList = hwAxisRes;
               console.log('[SparkLink HID] 成功读取键盘硬件板载支持轴体列表:', hwAxisRes);
@@ -609,6 +812,7 @@ class KeyboardService {
               }
               return null;
             }, 800);
+            if (stale('getUSBModeStatus')) return;
             if (usbRes && typeof usbRes === 'object') {
               this.usbModeStatus = usbRes;
             }
@@ -618,6 +822,7 @@ class KeyboardService {
             try {
               matrixKeys = await safeQuery(() => this.getKeyMatrix(), 800);
             } catch (e) {}
+            if (stale('getKeyMatrix')) return;
 
             const resolvedName = this.deviceInfo?.name || this.deviceInfo?.model || targetDevice.productName || '';
             this.deviceProfile = analyzeDeviceCapabilities({
@@ -628,8 +833,29 @@ class KeyboardService {
               keyCount: matrixKeys?.length || undefined,
             });
 
+            // 诊断补全：固件版本 (appVersion)、硬件矩阵键数、按真实信息重新识别的档案。
+            // 只补全本次连接捕获的那份快照对象（令牌校验已通过；若期间已换设备，上面的 stale() 早已返回）
+            if (this.lastDiagnostics !== diagnostics) {
+              console.debug(DIAGNOSTICS_LOG_PREFIX, '后台回读放弃：诊断快照已被新的连接替换',
+                formatDiagnosticsLine({ connectionSeq: connectionToken.seq, device: connectionToken.identity }));
+              return;
+            }
+            enrichDiagnostics(diagnostics, {
+              appVersion: this.deviceInfo?.appVersion ?? null,
+              matrixKeyCount: matrixKeys?.length ?? null,
+              profile: { id: this.deviceProfile?.id ?? null, name: this.deviceProfile?.name ?? null },
+              readback: 'done',
+            });
+            logDiagnostics('回读完成', diagnostics);
+
             this.emitChange();
           } catch (bgErr) {
+            if (stale('error')) return;
+            enrichDiagnostics(diagnostics, {
+              readback: 'error',
+              readbackError: String(bgErr?.message || bgErr),
+            });
+            logDiagnostics('回读中断', diagnostics);
             console.warn('[SparkLink HID] 异步回读硬件高级特性提示:', bgErr);
           }
         })();
@@ -1369,16 +1595,6 @@ class KeyboardService {
     return false;
   }
 
-  // 获取实时下压行程 (Route)
-  async getRoute(row) {
-    if (!this.sdk || !this.connected) return null;
-    try {
-      return await this.sdk.getRoute({ row });
-    } catch (e) {
-      return null;
-    }
-  }
-
   // 开始全键校准
   async startCalibration() {
     if (!this.sdk || !this.connected) return false;
@@ -2003,7 +2219,8 @@ class KeyboardService {
   // 切换目标星闪键盘外设 (支持用户在顶部/侧栏快捷切换)
   async switchDevice(targetDevice) {
     if (!targetDevice) return false;
-    console.log('[SparkLink HID] 切换目标设备:', targetDevice);
+    // 只打印摘要：条目内含 hidDevice（serialNumber 为 SN 原文），不得整体打进控制台 / 日志
+    console.log('[SparkLink HID] 切换目标设备:', summarizeTargetDevice(targetDevice));
     return await this.autoConnect(targetDevice);
   }
 

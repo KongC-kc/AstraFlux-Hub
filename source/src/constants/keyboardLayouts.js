@@ -3,6 +3,10 @@
 // 基于工业级物理坐标网格 (x, y, width, height) 建模，彻底杜绝 flex 累积误差与错位
 
 import { DV63_LAYOUT as LEGACY_DV63 } from './dv63Layout.js';
+// NEXUS61X 官方 61 键配列：纯数据放在 .mjs（Node 可直接 import），这里只做接入/re-export
+import { LAYOUT_NEXUS61X, isNexus61XProfile } from './nexus61xLayout.mjs';
+
+export { LAYOUT_NEXUS61X };
 
 // ── 1. 经典 60% 配列 (61 Keys, 15u) ──
 export const LAYOUT_60 = [
@@ -533,6 +537,8 @@ export const LAYOUT_98 = [
 export const SUPPORTED_KEYBOARD_LAYOUTS = [
   { key: '60', name: '60% 经典配列 (61键)', keyCount: 61, layout: LAYOUT_60, widthUnits: 15, heightUnits: 5 },
   { key: '61', name: '60% 经典配列 (61键)', keyCount: 61, layout: LAYOUT_60, widthUnits: 15, heightUnits: 5 },
+  // NEXUS61X 官方配列：同为 61 键但底行依次是 Ctrl/Win/Alt/Space/Alt/Menu/Ctrl/FN1，与通用 60% 不同
+  { key: 'nexus61x', name: 'NEXUS61X 61 键配列 (FN1)', keyCount: 61, layout: LAYOUT_NEXUS61X, widthUnits: 15, heightUnits: 5 },
   { key: '64', name: '左移 64 配列', keyCount: 64, layout: LAYOUT_64, widthUnits: 15, heightUnits: 5 },
   { key: '68', name: '紧凑 68 配列', keyCount: 68, layout: LAYOUT_68, widthUnits: 16, heightUnits: 5 },
   { key: '75', name: '75% 电竞配列', keyCount: 82, layout: LAYOUT_75, widthUnits: 16, heightUnits: 6.15 },
@@ -560,6 +566,8 @@ export function getLayoutBounds(layout) {
 }
 
 export function getLayoutDisplayName(layout) {
+  // 同为 61 键的 NEXUS61X 配列按对象身份判定，不能被下方按键数兜底显示成「60% 经典配列」
+  if (layout === LAYOUT_NEXUS61X) return 'NEXUS61X 61 键配列 (FN1)';
   const count = getKeyCountForLayout(layout);
   if (count === 61 || count === 60) return '60% 经典配列 (61键)';
   const found = SUPPORTED_KEYBOARD_LAYOUTS.find((item) => item.keyCount === count);
@@ -575,6 +583,11 @@ export function getLayoutByKey(key) {
 
 export function resolveLayoutForProfile(profile) {
   if (!profile) return LAYOUT_68;
+
+  // 0. NEXUS61X 专属配列必须最先判定：它的 layout 键 'nexus61x' 含子串 "61"、总键数也是 61，
+  //    若落到下方「61 键强特征」分支会被截成通用 LAYOUT_60（底行 Win/Win/App/Ctrl，没有 FN1）。
+  if (isNexus61XProfile(profile)) return LAYOUT_NEXUS61X;
+
   const lKey = (profile.layout || profile.layoutCategory || '').toLowerCase();
   const mName = (profile.model || profile.name || '').toUpperCase();
   const keyCount = Number(

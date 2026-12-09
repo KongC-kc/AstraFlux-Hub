@@ -13,10 +13,15 @@ import {
   AlertTriangle,
   ExternalLink,
   ShieldCheck,
+  Lock,
+  ClipboardCopy,
+  ArrowUpCircle,
 } from 'lucide-react';
 import { useToast } from './ToastProvider';
 import { keyboardService } from '../services/keyboardService';
 import { updaterService } from '../services/updaterService';
+// fork 构建标识：NEXUS61X 测试版默认开启只读模式，卡片文案据此说明
+import { FORK_TEST_BUILD } from '../constants/buildInfo';
 import { checkKeyboardFirmwareUpdate, VENDOR_FIRMWARE_CHANNELS } from '../services/firmwareService';
 
 export default function SettingsTab({ 
@@ -40,6 +45,16 @@ export default function SettingsTab({
 
   // 7次点击进入开发者后台
   const [devClickCount, setDevClickCount] = useState(0);
+
+  // 只读模式（首次接触排查用）：以 keyboardService 状态广播里的 state.readOnly 为准
+  const [readOnly, setReadOnlyState] = useState(() => keyboardService.readOnly === true);
+
+  useEffect(() => {
+    const unsubscribe = keyboardService.subscribe((state) => {
+      if (typeof state?.readOnly === 'boolean') setReadOnlyState(state.readOnly);
+    });
+    return unsubscribe;
+  }, []);
 
   const shortName = deviceProfile?.shortName || '设备';
 
@@ -97,8 +112,39 @@ export default function SettingsTab({
     }
   };
 
+  // 切换只读模式（持久化 + 服务层立即生效；开启后所有写设备的方法直接被拒绝，只隐藏按钮不算）
+  const handleToggleReadOnly = (next) => {
+    const applied = keyboardService.setReadOnly(next);
+    addToast({
+      message: applied
+        ? '只读模式已开启：所有写入键盘的操作已在服务层拦截，仅保留回读与诊断。'
+        : '只读模式已关闭：可以正常写入键盘。',
+      type: applied ? 'warning' : 'success',
+    });
+  };
+
+  // 复制连接诊断（脱敏副本，SN 已打码）
+  const handleCopyDiagnostics = async () => {
+    const diagnostics = keyboardService.getDiagnostics();
+    if (!diagnostics) {
+      addToast({ message: '尚未连接设备', type: 'warning' });
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(diagnostics, null, 2));
+      addToast({ message: '诊断信息已复制到剪贴板（SN 已打码）', type: 'success' });
+    } catch (err) {
+      console.log('[SparkLink HID][诊断] 剪贴板不可用，诊断信息如下：', diagnostics);
+      addToast({ message: '复制失败：剪贴板不可用，请在控制台查看 [SparkLink HID][诊断] 日志', type: 'error' });
+    }
+  };
+
   // 恢复出厂
   const handleRestoreFactory = async () => {
+    if (keyboardService.readOnly) {
+      addToast({ message: '只读模式已开启：已拦截「恢复出厂设置」。', type: 'warning' });
+      return;
+    }
     setIsRestoring(true);
     try {
       await keyboardService.finishCalibration();
@@ -118,6 +164,10 @@ export default function SettingsTab({
 
   // 急救恢复
   const handleEmergencyRecovery = async () => {
+    if (keyboardService.readOnly) {
+      addToast({ message: '只读模式已开启：已拦截「按键无法输入急救」。', type: 'warning' });
+      return;
+    }
     setIsRecovering(true);
     try {
       await keyboardService.emergencyInputRecovery();
@@ -134,6 +184,10 @@ export default function SettingsTab({
 
   // 软重启
   const handleRestartDevice = async () => {
+    if (keyboardService.readOnly) {
+      addToast({ message: '只读模式已开启：已拦截「软重启键盘主控」。', type: 'warning' });
+      return;
+    }
     setIsRestarting(true);
     try {
       const lastVendorId = keyboardService.device?.vendorId;
@@ -141,6 +195,8 @@ export default function SettingsTab({
       const lastProductName = keyboardService.device?.productName;
 
       await keyboardService.finishCalibration();
+      // 只读模式下不得绕过服务层直接向 SDK 下发 highPollingRateReset（会复位主控 USB）；此处抛错由下方 catch 吞掉
+      keyboardService.assertWritable();
       if (keyboardService.sdk && typeof keyboardService.sdk.highPollingRateReset === 'function') {
         await keyboardService.sdk.highPollingRateReset().catch(() => {});
       }
@@ -293,8 +349,63 @@ export default function SettingsTab({
 
         </div>
 
-        {/* 右列：设备维护与重置 */}
+        {/* 右列：只读模式 / 设备维护与重置 */}
         <div className="col space-y-4">
+
+          {/* 只读模式（首次连接排查用）与连接诊断 */}
+          <div className="section-box p-4 rounded-xl border border-[var(--border-color)] bg-[var(--bg-secondary)] space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="section-title flex items-center text-sm font-bold text-[var(--text-primary)]">
+                <Lock className={`w-4 h-4 mr-1.5 ${readOnly ? 'text-amber-500' : 'text-[var(--info-color)]'}`} />
+                <span>只读模式（首次连接排查用）</span>
+              </h3>
+              {readOnly && (
+                <span className="text-xs font-mono px-2.5 py-0.5 rounded-full bg-amber-500/10 text-amber-600 dark:text-amber-400 font-bold border border-amber-500/20 whitespace-nowrap shrink-0">
+                  READ-ONLY · 写入已拦截
+                </span>
+              )}
+            </div>
+
+            <label className="relative flex items-start justify-between gap-3 cursor-pointer select-none">
+              <div className="text-xs text-[var(--text-secondary)] leading-relaxed">
+                开启后，所有会写入键盘或提交 Flash 的操作都会在服务层被直接拒绝（不只是隐藏按钮），只保留回读。
+                {FORK_TEST_BUILD
+                  ? 'NEXUS61X 测试版默认开启，确认设备识别无误后再关闭。'
+                  : '首次接入新机型时建议先开启，核对诊断信息无误后再关闭。'}
+                也可用地址参数 <code className="font-mono text-[var(--info-color)]">?readonly=1</code> / <code className="font-mono text-[var(--info-color)]">?readonly=0</code> 强制开启 / 关闭，开关状态会记忆。
+              </div>
+              <div className="relative inline-flex items-center shrink-0 mt-0.5">
+                <input
+                  type="checkbox"
+                  checked={readOnly}
+                  onChange={(e) => handleToggleReadOnly(e.target.checked)}
+                  className="sr-only peer"
+                />
+                <div className="w-10 h-5.5 bg-[var(--primary-09)] peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-[var(--border-color)] after:border after:rounded-full after:h-4.5 after:w-4.5 after:transition-all peer-checked:bg-amber-500"></div>
+              </div>
+            </label>
+
+            {readOnly && (
+              <div className="p-2.5 rounded-lg bg-amber-500/5 border border-amber-500/20 flex items-start space-x-2 text-xs text-amber-600 dark:text-amber-400/90 leading-relaxed font-medium">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>
+                  <strong>只读模式已开启：</strong>下方「急救 / 恢复出厂 / 软重启」以及其它页面的写入操作均已在服务层拦截；回读类查询与诊断不受影响。若键盘正处于校准模式，请先关闭只读模式再退出校准或使用急救。
+                </span>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <button
+                onClick={handleCopyDiagnostics}
+                className="btn btn-primary text-xs flex items-center space-x-1.5 py-1.5 px-3.5 cursor-pointer shadow-sm font-bold"
+              >
+                <ClipboardCopy className="w-3.5 h-3.5" />
+                <span>复制诊断信息</span>
+              </button>
+              <span className="text-xs text-[var(--text-tertiary)]">VID:PID、固件版本、HID collection、识别档案、矩阵键数（SN 打码）；控制台前缀 <code className="font-mono">[SparkLink HID][诊断]</code></span>
+            </div>
+          </div>
+
           <div className="section-box p-4 rounded-xl border border-[var(--border-color)] bg-[var(--bg-secondary)] space-y-3">
             <div className="section-head">
               <h3 className="section-title flex items-center text-sm font-bold text-[var(--text-primary)]">
@@ -306,7 +417,7 @@ export default function SettingsTab({
             <div className="space-y-2.5 pt-1">
               <button
                 onClick={handleEmergencyRecovery}
-                disabled={isRecovering}
+                disabled={isRecovering || readOnly}
                 className="w-full p-3 rounded-xl border border-amber-300 bg-amber-500/10 hover:bg-amber-500/15 text-left transition text-amber-600 dark:text-amber-400 cursor-pointer disabled:opacity-60"
               >
                 <div className="flex items-center space-x-1.5 font-bold text-[13px]">
@@ -320,7 +431,7 @@ export default function SettingsTab({
 
               <button
                 onClick={handleRestoreFactory}
-                disabled={isRestoring}
+                disabled={isRestoring || readOnly}
                 className="w-full p-3 rounded-xl border border-rose-200 bg-rose-50/50 hover:bg-rose-50 text-left transition text-rose-700 cursor-pointer disabled:opacity-60"
               >
                 <div className="flex items-center space-x-1.5 font-bold text-[13px]">
@@ -332,7 +443,7 @@ export default function SettingsTab({
 
               <button
                 onClick={handleRestartDevice}
-                disabled={isRestarting}
+                disabled={isRestarting || readOnly}
                 className="w-full p-3 rounded-xl border border-[var(--border-color)] bg-[var(--bg-tertiary)] hover:bg-[var(--primary-09)] text-left transition text-[var(--text-secondary)] cursor-pointer disabled:opacity-60"
               >
                 <div className="flex items-center space-x-1.5 font-bold text-[13px]">

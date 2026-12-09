@@ -1,6 +1,8 @@
 // 星闪外设设备能力与规格分析中心
 // 支持通用性星闪键盘驱动 HUB 架构：动态分析不同键盘型号的最大回报率与硬件特性
 
+import { NEXUS61X_DEVICE, isNexus61XDevice } from './nexus61x.mjs';
+
 export const RATE_HZ_TO_SDK = {
   32000: 'R32KHz',
   16000: 'R16KHz',
@@ -255,6 +257,37 @@ export const DEVICE_PROFILES = {
       doubleLighting: true,
       stripLighting: true,
     },
+  },
+  NEXUS61X: {
+    id: 'nexus61x',
+    brand: 'Nexus',
+    model: 'Nexus61X',
+    name: 'Nexus 61X 磁轴键盘',
+    shortName: 'Nexus61X',
+    type: 'keyboard',
+    layout: 'nexus61x',
+    layoutCategory: '61keys',
+    layoutName: 'NEXUS61X 61 键配列（FN1）',
+    totalKeys: 61,
+    totalKeyCount: 61,
+    vendorId: NEXUS61X_DEVICE.vendorId,
+    productId: NEXUS61X_DEVICE.productId,
+    connectionLabel: 'WebHID · NEXUS61X',
+    maxPollingRate: 8000,
+    hardRateCeiling: 8000,
+    // Conservative until the physical device returns its supported-rate list.
+    supportedPollingRates: [1000],
+    defaultPollingRate: 1000,
+    minActuationPoint: 0.01,
+    features: {
+      magneticAxis: true,
+      rtSupport: true,
+      socdSupport: true,
+      socdV2: true,
+      rgbLighting: true,
+      continuousRt: false,
+    },
+    evidence: 'NEXUS61X product identity is matched only at USB VID:PID 0x1CA6:0x6A07; matrix coordinates and firmware support are read from the physical device.',
   },
   AE64_PRO: {
     id: 'ae64_pro',
@@ -680,7 +713,17 @@ export function analyzeDeviceCapabilities(descriptor = {}) {
   const customMatch = (vendorId && productId) ? customDeviceRegistry?.getProfile(vendorId, productId) : null;
   const catalogMeta = (vendorId && productId) ? getSparklinkDeviceMeta(vendorId, productId) : null;
 
-  if (customMatch) {
+  // -1. NEXUS61X 精确身份（VID:PID 0x1CA6:0x6A07，或官方精确型号名 nexus61x / 61x）优先于
+  //     动态设备库、官方目录与型号关键词："Nexus 61X" 含 "61"，否则会被下方的 60/61 关键词分支
+  //     吞成通用 60% 档案（或被 '61' 关键词误判成 AE61 Pro）；动态库条目也不得覆盖精确身份。
+  if (isNexus61XDevice({ vendorId, productId, productName })) {
+    // Exact public NEXUS61X hardware gate; do not infer this profile from the number 61 alone.
+    baseProfile = {
+      ...DEVICE_PROFILES.NEXUS61X,
+      vendorId: vendorId ?? NEXUS61X_DEVICE.vendorId,
+      productId: productId ?? NEXUS61X_DEVICE.productId,
+    };
+  } else if (customMatch) {
     baseProfile = {
       ...customMatch,
       name: productName || customMatch.name,

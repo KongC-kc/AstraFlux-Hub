@@ -32,7 +32,8 @@ import {
   ArrowRight,
   Users,
   DownloadCloud,
-  Info
+  Info,
+  Lock
 } from 'lucide-react';
 import { 
   resolveLayoutForProfile, 
@@ -42,7 +43,12 @@ import {
   getLayoutDisplayName,
   getLayoutBounds
 } from './constants/keyboardLayouts';
+// 与 resolveLayoutForProfile 用同一个 61X 判定（内置档案 id 'nexus61x'，以及生态库派生的
+// id 'nexus_61x' / model 'Nexus61X' 都算），供下方矩阵自愈与 findHwCoords 的 61X 专属分支复用。
+import { isNexus61XProfile } from './constants/nexus61xLayout.mjs';
 import { keyboardService } from './services/keyboardService';
+// 只读守卫在拦截写入时派发的浏览器事件名（detail.method）：顶栏据此弹「只读模式：已阻止写入」提示
+import { READ_ONLY_BLOCKED_EVENT } from './services/readOnlyGuard.mjs';
 import { axisService, PRIMARY_AXES, getDefaultAxisForProfile } from './services/axisService';
 import { profileService } from './services/profileService';
 
@@ -80,6 +86,11 @@ import { updaterService } from './services/updaterService';
 import { HID_KEYCODES } from './constants/keycodes';
 import { resolveKeyForLayer, LAYER_DEFINITIONS } from './constants/layerLayouts';
 import { computeKeyLighting, computeStripLedColor } from './utils/lightingEffects';
+
+// 只读模式拦截提示（顶栏 toast）的节流间隔与文案：一次操作可能连触发多个写方法，2.5 秒内最多弹一条；
+// 关闭入口 = 左侧导航「其他设置」页的「只读模式」开关
+const READ_ONLY_BLOCKED_TOAST_INTERVAL_MS = 2500;
+const READ_ONLY_BLOCKED_TOAST_MESSAGE = '只读模式：已阻止写入。确认设备无误后可在「其他设置 → 只读模式」关闭';
 
 export default function App() {
   const { addToast } = useToast();
@@ -146,6 +157,9 @@ export default function App() {
     ? getLayoutByKey(overrideLayoutKey) 
     : resolveLayoutForProfile(deviceProfile);
   const KEY_COUNT = getKeyCountForLayout(ACTIVE_LAYOUT);
+  // 当前档案是否为 NEXUS61X（与 ACTIVE_LAYOUT 的解析规则同源）。只取布尔值放进依赖数组，
+  // 不把整个 deviceProfile 对象加进去，避免档案对象换引用时反复触发 HID 矩阵读取。
+  const isNexus61xProfile = isNexus61XProfile(deviceProfile);
 
   // 视觉键位按 row-major 顺序展开 (与硬件矩阵按序对齐，严格过滤占位 spacer)
   const VISUAL_KEY_ORDER = useMemo(
@@ -182,6 +196,8 @@ export default function App() {
   const [activeTab, setActiveTab] = useState(qs.get('tab') || 'trigger'); // 'lighting' | 'trigger' | 'keybinds' | 'advanced' | 'performance'
   const [triggerSubTab, setTriggerSubTab] = useState(qs.get('subtab') || 'trigger'); // 'trigger' | 'deadzone' | 'switch'
   const [isConnected, setIsConnected] = useState(false);
+  // 只读模式（NEXUS61X 测试版默认开启）：顶栏徽标据此显示；随 keyboardService.subscribe 的 state.readOnly 更新
+  const [readOnly, setReadOnly] = useState(() => keyboardService.readOnly === true);
   const [device, setDevice] = useState(null);
   const [authorizedDevices, setAuthorizedDevices] = useState([]);
   const [showAddDeviceModal, setShowAddDeviceModal] = useState(qs.get('modal') === 'add');
@@ -1544,6 +1560,20 @@ export default function App() {
 
   const syncedDeviceIdRef = useRef(null);
 
+  // 只读模式拦截提示：readOnlyGuard 拦截写入时派发 sparklink:readonly-blocked（detail.method），
+  // 用户点了没反应会以为坏了，这里弹一条 info toast（节流见上方常量）；卸载时移除监听
+  useEffect(() => {
+    let lastShownAt = 0;
+    const handleReadOnlyBlocked = () => {
+      const now = Date.now();
+      if (now - lastShownAt < READ_ONLY_BLOCKED_TOAST_INTERVAL_MS) return;
+      lastShownAt = now;
+      addToast({ message: READ_ONLY_BLOCKED_TOAST_MESSAGE, type: 'info', duration: 3500 });
+    };
+    window.addEventListener(READ_ONLY_BLOCKED_EVENT, handleReadOnlyBlocked);
+    return () => window.removeEventListener(READ_ONLY_BLOCKED_EVENT, handleReadOnlyBlocked);
+  }, [addToast]);
+
   useEffect(() => {
     // 异步加载星闪云端与本地轴体库
     axisService.loadAxisList().then((list) => {
@@ -1554,6 +1584,7 @@ export default function App() {
 
     const unsubscribe = keyboardService.subscribe(async (state) => {
       setIsConnected(state.connected);
+      setReadOnly(state.readOnly === true);
       setDevice(state.device || null);
       if (state.info) setHardwareInfo(state.info);
       if (state.deviceFeatures) setHardwareFeatures(state.deviceFeatures);
@@ -2080,7 +2111,12 @@ export default function App() {
         }
 
         // 硬件物理矩阵自愈：若当前视觉配列键数与硬件底层矩阵不一致且未手动指定覆盖，自愈切换至真实物理配列
-        if (!overrideLayoutKey && matrix.length !== VISUAL_KEY_ORDER.length) {
+        // NEXUS61X 例外：它的专属配列（底行 Ctrl/Win/Alt/Space/Alt/Menu/Ctrl/FN1）同为 61 键，一旦进入
+        // 下方「60/61 键 → LAYOUT_60」分支就会被顶成通用 60% 配列，所以整段自愈直接跳过，
+        // 只走后面的「按序对齐」（矩阵 61 键）或「回落视觉坐标」（矩阵非 61 键）。
+        if (isNexus61xProfile) {
+          console.log('[SparkLink HID] NEXUS61X：已为 61X 跳过按键数自愈（保留专属配列），矩阵键数', matrix.length, '视觉键数', VISUAL_KEY_ORDER.length);
+        } else if (!overrideLayoutKey && matrix.length !== VISUAL_KEY_ORDER.length) {
           if (matrix.length === 60 || matrix.length === 61) {
             setOverrideLayoutKey('60');
             return;
@@ -2127,7 +2163,8 @@ export default function App() {
       setHwKeyCoords(null);
       setOverrideLayoutKey(null);
     }
-  }, [isConnected, overrideLayoutKey, VISUAL_KEY_ORDER.length]);
+    // isNexus61xProfile 进依赖：保证「先识别到 61X 档案、后读到矩阵」时上面的判断用的是最新档案
+  }, [isConnected, overrideLayoutKey, VISUAL_KEY_ORDER.length, isNexus61xProfile]);
 
   // 解析按键的硬件矩阵坐标 (优先经过真机校验的精确行列坐标，支持空格 5 颗独立灯珠，回落动态探针)
   const findHwCoords = useCallback((id) => {
@@ -2163,6 +2200,22 @@ export default function App() {
       };
     }
 
+    // NEXUS61X：下面那组硬编码是 64 键/左移 64 配列的电气坐标（Space→5,6、Fn→5,10 …），
+    // 对 61X 不成立（61X 底行是 Ctrl/Win/Alt/Space/Alt/Menu/Ctrl/FN1）。61X 在没有真机矩阵时
+    // 只认当前配列自带的坐标（nexus61xLayout.mjs 的官方前端回退表 row/col，已随 ACTIVE_LAYOUT
+    // 进入 KEY_LAYOUT_INDEX），拿不到合法数字就返回 null，绝不落入 64 键硬编码。
+    if (isNexus61xProfile) {
+      const layoutKey = KEY_LAYOUT_INDEX[id];
+      if (layoutKey && typeof layoutKey.row === 'number' && typeof layoutKey.col === 'number') {
+        return {
+          ...layoutKey,
+          row: Math.round(Number(layoutKey.row)),
+          col: Math.round(Number(layoutKey.col)),
+        };
+      }
+      return null;
+    }
+
     // 针对 64 键/左移 64 配列电气坐标权威回落校准
     if (id === 'Space') return { row: 5, col: 6 };
     if (id === 'AltRight') return { row: 5, col: 9 };
@@ -2188,7 +2241,7 @@ export default function App() {
       };
     }
     return null;
-  }, [deviceProfile, KEY_LAYOUT_INDEX, hwKeyCoords]);
+  }, [deviceProfile, isNexus61xProfile, KEY_LAYOUT_INDEX, hwKeyCoords]);
 
   // 改键功能写入（支持点击分配或直接拖拽替换至目标键位）
   const handleAssignKeyToSpecificKeys = useCallback(async (targetIds, newKeyItem) => {
@@ -2887,6 +2940,22 @@ export default function App() {
             <Cable className="w-3.5 h-3.5" style={{ color: isConnected ? 'var(--success-color)' : 'var(--text-disabled)' }} />
             <span className="font-mono whitespace-nowrap">{isConnected ? t('app.pluggedInRate') : t('app.connectDevice')}</span>
           </button>
+
+          {/* 只读模式徽标（所有页面可见；NEXUS61X 测试版默认开启）：点击跳到「其他设置 → 只读模式」开关 */}
+          {readOnly && (
+            <button
+              type="button"
+              onClick={() => {
+                setCurrentView('device');
+                handleTabChange('settings');
+              }}
+              className="flex items-center gap-1.5 h-7 px-2.5 rounded-lg text-xs font-bold transition cursor-pointer bg-amber-500/10 hover:bg-amber-500/20 text-amber-600 dark:text-amber-400 border border-amber-500/30 shadow-2xs group"
+              title="只读模式已开启：所有写入键盘的操作都会被拦截。点击前往「其他设置 → 只读模式」关闭"
+            >
+              <Lock className="w-3.5 h-3.5 text-amber-500 group-hover:scale-110 transition-transform" />
+              <span className="whitespace-nowrap">只读模式</span>
+            </button>
+          )}
 
           <button
             onClick={toggleTheme}
@@ -4516,6 +4585,8 @@ export default function App() {
               }}
               hwKeyCoords={hwKeyCoords}
               findHwCoords={findHwCoords}
+              deviceProfile={deviceProfile}
+              hardwareInfo={hardwareInfo}
             />
           )}
           {activeTab === 'macro' && (

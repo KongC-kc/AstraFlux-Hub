@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { useToast } from './ToastProvider';
 import { keyboardService } from '../services/keyboardService';
+import NexusSocdV2Panel from './NexusSocdV2Panel';
 import { DV63_LAYOUT } from '../constants/dv63Layout';
 
 // 星闪官方 7 大磁轴高级键定义
@@ -548,7 +549,9 @@ export default function AdvancedTab({
   lastVirtualKeyClick = null,
   onConfiguredKeysChange,
   hwKeyCoords = null,
-  findHwCoords: findHwCoordsProp
+  findHwCoords: findHwCoordsProp,
+  deviceProfile = null,
+  hardwareInfo = null
 }) {
   const { addToast } = useToast();
 
@@ -1078,7 +1081,14 @@ export default function AdvancedTab({
   };
 
   // 监听上方虚拟键盘点击：在概览模式下不进行强制跳转！
+  // NEXUS61X SOCD V2 面板有槽位聚焦时，同一次点击归 V2 槽位（见 NexusSocdV2Panel 的
+  // onSlotFocusChange）。这里用 ref 读取最新聚焦状态，而不是把 state 加进下方 effect 的依赖
+  // （否则依赖变化会让同一次点击被再处理一遍）。React 同一次提交里子组件 effect 先于父组件
+  // 执行：V2 面板先消费点击，本 effect 再读到 ref === true 直接返回，不污染 V1 槽位草稿。
+  // 面板卸载（非 nexus61x / 切到其它高级键页）时它会回报 false，ref 不会卡在 true。
+  const v2SlotFocusedRef = useRef(false);
   useEffect(() => {
+    if (v2SlotFocusedRef.current) return;
     if (!lastVirtualKeyClick || !lastVirtualKeyClick.char) return;
     const { char } = lastVirtualKeyClick;
 
@@ -2992,6 +3002,22 @@ export default function AdvancedTab({
                 {/* 6. SOCD 设定优先 (1:1 对标官网 Image 2: 仅绑定按键1与绑定按键2，右侧触发条件，双方互相绑定并互相显示) */}
                 {activeTab === 'SOCD' && (
                   <div className="flex-1 flex flex-col justify-between h-full py-0.5 min-h-0">
+                    {/* NEXUS61X 专属 SOCD V2（三键组）挂载点：仅 deviceProfile.id === 'nexus61x' 时渲染，写入只由面板内显式按钮触发 */}
+                    {deviceProfile?.id === 'nexus61x' && (
+                      <div className="shrink-0 mb-1.5">
+                        <NexusSocdV2Panel
+                          deviceProfile={deviceProfile}
+                          hardwareInfo={hardwareInfo}
+                          layout={layout}
+                          findHwCoords={findHwCoordsProp}
+                          hwKeyCoords={hwKeyCoords}
+                          lastKeyClick={lastVirtualKeyClick}
+                          deviceScopeKey={deviceScopeKey}
+                          onSlotFocusChange={(focused) => { v2SlotFocusedRef.current = focused === true; }}
+                        />
+                      </div>
+                    )}
+
                     {/* 上半部分：左右分栏布局 */}
                     <div className="flex-1 flex items-stretch divide-x divide-zinc-200 dark:divide-zinc-800 gap-6 min-h-0">
                       {/* 左栏：SOCD 介绍 + 仅两个绑定槽位 + 延迟时间 */}

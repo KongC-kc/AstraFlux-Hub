@@ -17,6 +17,8 @@ import {
 } from 'lucide-react';
 import { DV63_LAYOUT } from '../constants/dv63Layout';
 import { getLayoutBounds } from '../constants/keyboardLayouts';
+// NEXUS61X 档案判定（纯逻辑；与 App.jsx 同一来源），校准坐标回落对 61X 跳过 64 键硬编码表
+import { isNexus61XProfile } from '../constants/nexus61xLayout.mjs';
 import { keyboardService } from '../services/keyboardService';
 import KeyTravelIndicator from './KeyTravelIndicator';
 import { useI18n } from '../i18n/LanguageContext';
@@ -50,6 +52,51 @@ export function calculateKeyTravel(rawRoute, rawAdc, baseAdc, peakAdc, maxTravel
   return Number((ratio * maxTravel).toFixed(2));
 }
 
+/**
+ * 无真机矩阵时的校准坐标回落（纯函数；组件内 resolveHwCoord 在 hwMatrixMap / hwKeyCoords 都没有该键时调用）。
+ *
+ * 顺序：findHwCoords 探针 → 左移 64 配列电气坐标表 → 配列自带的 row/col → 视觉行列兜底。
+ * NEXUS61X（isNexus61x）跳过前两步，直接使用配列自带的 row/col（官方前端回退表），原因：
+ *   ① 那张表是 64 键专用的，对 61X 是错的：61X 官方回退为 Space→5,6 / AltRight→5,10 / Fn(FN1)→5,13 /
+ *      ShiftRight→4,13…，而表里的 AltRight→5,9 是 61X 的 Menu 位、Fn→5,10 是 61X 的 AltRight 位；
+ *   ② App.jsx 的 findHwCoords 在 hwKeyCoords 为空时内含同一张 64 键表（本组件不改 App.jsx），
+ *      真机矩阵可用时它返回的就是 hwKeyCoords（上一步已命中），不可用时只会给出同样错误的坐标。
+ * 校准本身是写操作（startCalibration / finishCalibration 已在只读守卫清单内），这里只改坐标来源。
+ */
+export function resolveCalibrationHwCoord(key, { findHwCoords = null, isNexus61x = false } = {}) {
+  if (!key || !key.id) return { row: 1, col: 0 };
+  if (!isNexus61x) {
+    if (findHwCoords) {
+      const c = findHwCoords(key.id);
+      if (c && typeof c.row === 'number' && typeof c.col === 'number') {
+        return { row: Math.round(Number(c.row)), col: Math.round(Number(c.col)) };
+      }
+    }
+    // 权威默认物理电气矩阵映射 (左移 64 配列电气坐标回退)
+    if (key.id === 'Space') return { row: 5, col: 6 };
+    if (key.id === 'AltRight') return { row: 5, col: 9 };
+    if (key.id === 'Fn') return { row: 5, col: 10 };
+    if (key.id === 'ArrowLeft') return { row: 5, col: 12 };
+    if (key.id === 'ArrowDown') return { row: 5, col: 13 };
+    if (key.id === 'ArrowRight') return { row: 5, col: 14 };
+    if (key.id === 'ShiftLeft') return { row: 4, col: 0 };
+    if (key.id === 'ShiftRight') return { row: 4, col: 12 };
+    if (key.id === 'ArrowUp') return { row: 4, col: 13 };
+    if (key.id === 'Delete') return { row: 4, col: 14 };
+    if (key.id === 'Quote') return { row: 3, col: 11 };
+    if (key.id === 'Enter') return { row: 3, col: 13 };
+    if (key.id === 'Backslash') return { row: 2, col: 13 };
+  }
+
+  if (typeof key.row === 'number' && typeof key.col === 'number') {
+    return { row: Math.round(Number(key.row)), col: Math.round(Number(key.col)) };
+  }
+  return {
+    row: Math.round(Number((key.rIdx ?? 0) + 1)),
+    col: Math.round(Number(key.colSeq ?? key.cIdx ?? 0)),
+  };
+}
+
 export default function CalibrationModal({ 
   isOpen, 
   onClose, 
@@ -57,6 +104,7 @@ export default function CalibrationModal({
   perKeySwitches = {},
   axisList = [],
   layout = DV63_LAYOUT,
+  deviceProfile = null,
   hwKeyCoords = null,
   findHwCoords = null,
   initialCalibratedKeys = null,
@@ -172,6 +220,16 @@ export default function CalibrationModal({
   // 硬件真实矩阵与各行按键映射
   const [hwMatrixMap, setHwMatrixMap] = useState(null);
 
+  // 当前是否为 NEXUS61X：优先 deviceProfile（App 目前未传，留作显式入口），否则按配列结构判定——
+  // 官方 61X 配列底行末键是 { id: 'Fn', label: 'FN1' } 且带 Menu 键；Hub 其它内置配列的 Fn 键 label 均为 'Fn'、无 Menu 键
+  const isNexus61x = useMemo(
+    () =>
+      isNexus61XProfile(deviceProfile) ||
+      flatKeys.some((k) => k.id === 'Fn' && k.label === 'FN1') ||
+      flatKeys.some((k) => k.id === 'Menu'),
+    [deviceProfile, flatKeys],
+  );
+
   // 解析任意按键的硬件电气行列坐标 (优先权威校验映射与探针映射)
   const resolveHwCoord = (k) => {
     if (!k || !k.id) return { row: 1, col: 0 };
@@ -188,34 +246,7 @@ export default function CalibrationModal({
         col: Math.round(Number(hwKeyCoords[k.id].col)),
       };
     }
-    if (findHwCoords) {
-      const c = findHwCoords(k.id);
-      if (c && typeof c.row === 'number' && typeof c.col === 'number') {
-        return { row: Math.round(Number(c.row)), col: Math.round(Number(c.col)) };
-      }
-    }
-    // 权威默认物理电气矩阵映射 (左移 64 配列电气坐标回退)
-    if (k.id === 'Space') return { row: 5, col: 6 };
-    if (k.id === 'AltRight') return { row: 5, col: 9 };
-    if (k.id === 'Fn') return { row: 5, col: 10 };
-    if (k.id === 'ArrowLeft') return { row: 5, col: 12 };
-    if (k.id === 'ArrowDown') return { row: 5, col: 13 };
-    if (k.id === 'ArrowRight') return { row: 5, col: 14 };
-    if (k.id === 'ShiftLeft') return { row: 4, col: 0 };
-    if (k.id === 'ShiftRight') return { row: 4, col: 12 };
-    if (k.id === 'ArrowUp') return { row: 4, col: 13 };
-    if (k.id === 'Delete') return { row: 4, col: 14 };
-    if (k.id === 'Quote') return { row: 3, col: 11 };
-    if (k.id === 'Enter') return { row: 3, col: 13 };
-    if (k.id === 'Backslash') return { row: 2, col: 13 };
-
-    if (typeof k.row === 'number' && typeof k.col === 'number') {
-      return { row: Math.round(Number(k.row)), col: Math.round(Number(k.col)) };
-    }
-    return {
-      row: Math.round(Number((k.rIdx ?? 0) + 1)),
-      col: Math.round(Number(k.colSeq ?? k.cIdx ?? 0)),
-    };
+    return resolveCalibrationHwCoord(k, { findHwCoords, isNexus61x });
   };
 
   // 1. 进入校准模式：下发硬件协议
