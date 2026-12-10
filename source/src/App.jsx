@@ -4450,6 +4450,8 @@ export default function App() {
           {/* 下半部分：动态 Tab 内容 */}
           {activeTab === 'lighting' && (
             <LightingTab
+              deviceProfile={deviceProfile}
+              readOnly={readOnly}
               currentMode={lightingMode}
               onModeChange={setLightingMode}
               selectStaticColor={selectStaticColor}

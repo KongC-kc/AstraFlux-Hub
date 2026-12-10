@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { keyboardService } from '../services/keyboardService';
 import { useToast } from './ToastProvider';
+import Nexus61xLightingPanel from './Nexus61xLightingPanel';
 import { OFFICIAL_LIGHTING_ICONS } from '../constants/officialLightingIcons';
 
 // 官方标准 19 种硬件预设灯效模式 (精准对齐官方逆向 Gi 协议: mode 0 ~ 18，L1 ~ L19)
@@ -126,7 +127,9 @@ function hexToHsv(hex) {
   return rgbToHsv(rgb.r, rgb.g, rgb.b);
 }
 
-export default function LightingTab({ 
+export default function LightingTab({
+  deviceProfile = null,
+  readOnly = false,
   currentMode: propMode,
   onModeChange,
   selectStaticColor: propSelectStaticColor = 0,
@@ -714,6 +717,9 @@ export default function LightingTab({
 
   return (
     <div className="panel-operation-lighting flex flex-col gap-2 flex-1 select-none h-full min-h-0 overflow-hidden">
+      {deviceProfile?.id === 'nexus61x' && (
+        <Nexus61xLightingPanel deviceProfile={deviceProfile} readOnly={readOnly} />
+      )}
       {/* 顶部操作与区域选择栏 */}
       <div className="flex items-center justify-between px-1 shrink-0">
         <div className="flex items-center space-x-2">
