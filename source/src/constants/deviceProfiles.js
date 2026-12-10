@@ -287,6 +287,21 @@ export const DEVICE_PROFILES = {
       rgbLighting: true,
       continuousRt: false,
     },
+    // NEXUS61X 上下双灯位设计（协议层已确认 Keyboard 区域用 lamp:'DoubleLighting'）。
+    // 能力标记：在真机 `$r` 能力回读（getNexus61xLightingCapabilities）确认 dualColorEnabled 前，
+    // 不得据这些标记开放下灯写入——只用于双灯 UI 骨架与只读诊断展示。
+    isDoubleLighting: true,
+    dualColor: {
+      supported: true,
+      protocolVersion: 2,
+    },
+    lightingTopology: {
+      rows: 6,
+      cols: 14,
+      slots: 84,
+      isDoubleLighting: true,
+      note: '官方能力回读 (Qr t=1 n=5) 的 6×14=84 下灯网格，需真机确认；与 61 键物理矩阵不同',
+    },
     evidence: 'NEXUS61X product identity is matched only at USB VID:PID 0x1CA6:0x6A07; matrix coordinates and firmware support are read from the physical device.',
   },
   AE64_PRO: {

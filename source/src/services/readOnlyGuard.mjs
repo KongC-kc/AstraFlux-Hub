@@ -51,6 +51,15 @@ export const WRITE_METHOD_NAMES = Object.freeze([
   'setDecorateCustom',
   'setLightingSleepTime',
 
+  // NEXUS61X 下灯（WP-F1 上下灯位独立调色）：私有 Qr(t=2, …) 编码 + sendCustomProtocol 写入；
+  // 上灯每键颜色走公开 SDK setLightingCustom，下灯每键颜色走 setLightingDirectDrive。下灯协议自带写入确认，不调 GFSParamSave。
+  'setLowerLightingBase',
+  'setLowerLightingPalette',
+  'setLowerLightingCorrection',
+  'setLowerLightingCustomPacket',
+  'setNexus61xUpperCustomLighting',
+  'setNexus61xLowerCustomLightingDirectDrive',
+
   // 校准与复位：进入/退出校准锁定、恢复出厂
   'startCalibration', // sdk.calibrationStart：进入校准模式并锁定键盘输入
   'finishCalibration', // sdk.calibrationEnd + GFSParamSave('Calibration')
@@ -122,6 +131,12 @@ export const NON_WRITE_METHOD_NAMES = Object.freeze([
   'getUSBModeStatus',
   'getUSBModeStored',
   'isDoubleLighting',
+  // NEXUS61X 下灯只读回读（WP-F1）：Qr 查询 + parseCapabilities / decode*，不写设备
+  'getNexus61xLightingCapabilities',
+  'getLowerLightingBase',
+  'getLowerLightingPalette',
+  'getLowerLightingCorrection',
+  'getLowerLightingSaved',
   'loadAllHigherKeys',
   'readAllPerformance',
 
@@ -137,6 +152,8 @@ export const NON_WRITE_METHOD_NAMES = Object.freeze([
   'assertWritable',
   'getDiagnostics',
   '_recordDiagnostics',
+  // NEXUS61X 下灯只读能力探测摘要（后台回读并入诊断；只读，不写设备）
+  '_probeNexus61xLightingSummary',
 ]);
 
 /** 返回写方法清单的副本（供设置页展示与测试断言，修改副本不影响清单本身）。 */
