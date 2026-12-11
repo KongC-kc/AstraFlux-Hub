@@ -3,7 +3,7 @@
  *
  * 这些值与同目录上一级的 package.json 一一对应，改版本号时两处必须一起改
  * （tests/build-info.test.mjs 会做文本断言）：
- *   - BUILD_VERSION   ↔ package.json "version"      （当前 "1.1.3-nexus61x.1"）
+ *   - BUILD_VERSION   ↔ package.json "version"      （当前 "1.1.3-nexus61x.3"）
  *   - BUILD_FLAVOR    ↔ package.json "buildFlavor"  （当前 "nexus61x-test"）
  *   - FORK_TEST_BUILD ↔ buildFlavor === 'nexus61x-test' 时为 true
  *
@@ -18,4 +18,4 @@
 export const FORK_TEST_BUILD = true;
 export const BUILD_FLAVOR = 'nexus61x-test';
 export const BUILD_LABEL = 'NEXUS61X 测试版';
-export const BUILD_VERSION = '1.1.3-nexus61x.1';
+export const BUILD_VERSION = '1.1.3-nexus61x.3';

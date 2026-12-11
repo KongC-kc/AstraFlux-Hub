@@ -1,5 +1,9 @@
 import KeyboardSDK from '@sparklinkplayjoy/sdk-keyboard-v2';
 import {
+  AuthenticationError, SessionTimeoutError, getSparkLinkSession, isSessionDevice,
+  stopSparkLinkSession, withSparkLinkSession,
+} from './sparklinkSession.mjs';
+import {
   analyzeDeviceCapabilities,
   RATE_HZ_TO_SDK,
   RATE_SDK_TO_HZ,
@@ -280,6 +284,13 @@ function logDiagnostics(label, diagnostics) {
 // SOCD 面板也会直接调用 SDK。保存原始发送函数，让两条调用路径进入同一个逐帧检查。
 const privateTransports = new WeakMap();
 
+function sessionSnapshot(sdk) {
+  const session = getSparkLinkSession(sdk);
+  if (!session) return null;
+  const { legacy, authenticated, recovery, challengeSeen, authenticationRequired } = session;
+  return { legacy, authenticated, recovery, challengeSeen, authenticationRequired };
+}
+
 function lightingSession(service) {
   const { sdk, device, _connectionToken: token } = service;
   return () => {
@@ -336,7 +347,7 @@ class KeyboardService {
         } catch (e) {}
       }
       try {
-        this.sdk = new KeyboardSDK({
+        const rawSdk = new KeyboardSDK({
           configs: SPARKLINK_DEVICE_LIST.map((d) => ({
             vendorId: d.vendorId,
             productId: d.productId,
@@ -347,7 +358,13 @@ class KeyboardService {
           usagePage: [SPARKLINK_USAGE_PAGE, 0xffb0, 0xffa0, 0xff00, 65456, 1],
         });
 
-        const sdk = this.sdk;
+        const sdk = this.sdk = withSparkLinkSession(rawSdk, () => {
+          // init 的握手早于 connected 广播，两阶段共享同一个连接令牌。
+          if (!this._connectionToken || this.sdk !== sdk || (!this.connected && !this.isConnecting)) {
+            throw new Error('NexusHID 设备会话已失效');
+          }
+          return this._connectionToken;
+        });
         if (typeof sdk.sendCustomProtocol === 'function') {
           privateTransports.set(sdk, sdk.sendCustomProtocol.bind(sdk));
           sdk.sendCustomProtocol = (frame, parseResult, timeout) =>
@@ -472,10 +489,8 @@ class KeyboardService {
   }
 
   // 构造并输出一条结构化连接诊断（[SparkLink HID][诊断] 前缀，单次 console.log），存入 this.lastDiagnostics。
-  // 同时生成新的会话令牌（连接序号 + 设备身份 + 句柄 id）：后台回读闭包只凭这个令牌判断自己是否仍属于当前连接。
+  // 诊断与握手、后台回读共享连接令牌。
   _recordDiagnostics(device) {
-    this._connectionSeq += 1;
-    this._connectionToken = createConnectionToken(this._connectionSeq, device);
     this.lastDiagnostics = buildDiagnostics({
       device,
       profile: this.deviceProfile,
@@ -484,6 +499,7 @@ class KeyboardService {
       connectionSeq: this._connectionSeq,
     });
     Object.assign(this.lastDiagnostics, {
+      session: sessionSnapshot(this.sdk),
       firmwareRecovery: null, configResponsive: null, reason: null, protocolVersion: null,
     });
     logDiagnostics('连接', this.lastDiagnostics);
@@ -547,6 +563,10 @@ class KeyboardService {
 
   // 物理拔出或主动断开时的重置流程
   _resetDeviceHandle() {
+    this._connectionToken = null;
+    this.isConnecting = false;
+    this._connectAttempt = null;
+    void stopSparkLinkSession(this.sdk).catch(e => console.warn('[SparkLink HID] 会话清理失败:', e));
     this.connected = false;
     this.firmwareState = null;
     this.device = null;
@@ -576,6 +596,7 @@ class KeyboardService {
     }
 
     this.isConnecting = true;
+    const attempt = this._connectAttempt = Symbol('connect');
     try {
       this.initSDK();
       if (!this.sdk) return false;
@@ -599,6 +620,7 @@ class KeyboardService {
           console.warn('[SparkLink HID] sdk.getDevices 异常，降级直取 navigator.hid:', err);
         }
       }
+      if (this._connectAttempt !== attempt) return false;
       this.discoveredDevices = devices || [];
       // 只打印摘要：原始 HIDDevice 对象带 serialNumber（SN 原文），不得整体打进控制台 / 日志
       console.log('[SparkLink HID] 扫描到的设备列表:', (devices || []).map(summarizeHidDevice));
@@ -707,6 +729,13 @@ class KeyboardService {
           }
         }
 
+        if (this._connectAttempt !== attempt) return false;
+        // 在改写 SDK 当前 HID 句柄前停止旧心跳并排空会话，避免旧命令落到新设备。
+        await stopSparkLinkSession(this.sdk);
+        if (this._connectAttempt !== attempt) return false;
+        this.connected = false;
+        this._connectionToken = createConnectionToken(++this._connectionSeq, rawDev);
+
         // 同步注册至 SDK 内部 hidService，保持句柄单例与映射完整
         if (this.sdk?.deviceBase?.hidService) {
           const hs = this.sdk.deviceBase.hidService;
@@ -730,11 +759,16 @@ class KeyboardService {
 
         console.log('[SparkLink HID] 正在初始化与握手设备 ID:', targetDevice.id, rawDev.productName);
 
+        let authenticationError = null;
         try {
           await this.sdk.init(targetDevice.id);
         } catch (initErr) {
-          console.warn('[SparkLink HID] sdk.init 执行捕获:', initErr);
+          if (this._connectAttempt !== attempt) return false;
+          if (initErr instanceof AuthenticationError) authenticationError = initErr.message;
+          else if (isSessionDevice(rawDev)) throw initErr;
+          else console.warn('[SparkLink HID] sdk.init 执行捕获:', initErr);
         }
+        if (this._connectAttempt !== attempt) return false;
 
         // 严格物理校验：只有底层 HID 句柄真正成功 opened，才继续推进行政连接状态
         const hsDev = this.sdk?.deviceBase?.hidService?.device;
@@ -772,6 +806,20 @@ class KeyboardService {
         // 令牌与快照引用在此刻捕获：后台回读只允许补全这一次连接的快照。
         const diagnostics = this._recordDiagnostics(this.device);
         const connectionToken = this._connectionToken;
+        if (authenticationError) {
+          // 保留已打开的设备身份供横幅显示，禁止配置回读，并将本次握手报告为失败。
+          this.firmwareState = Object.freeze(classifyFirmwareState({ authenticationError }));
+          enrichDiagnostics(diagnostics, {
+            ...this.firmwareState, readback: 'error', readbackStage: 'authentication', readbackError: authenticationError,
+          });
+          logDiagnostics('回读中断', diagnostics);
+          this.emitChange();
+          return false;
+        }
+        if (diagnostics.session) {
+          const { legacy, recovery } = diagnostics.session;
+          console.log(`[SparkLink HID] NexusHID 会话：${recovery ? '固件恢复模式' : legacy ? '旧式设备（无需认证）' : '已认证'}`);
+        }
 
         // 关键性能优化：握手成功后立即广播已连接状态，实现 0 毫秒感知即刻点亮 UI
         this.emitChange();
@@ -786,7 +834,8 @@ class KeyboardService {
               new Promise((resolve) => { timer = setTimeout(() => resolve(onTimeout), timeoutMs); }),
             ]);
           } catch (e) {
-            return /time\s*out|timed out|超时/i.test(String(e?.message ?? e)) ? onTimeout : null;
+            if (e instanceof AuthenticationError) throw e;
+            return e instanceof SessionTimeoutError || /time\s*out|timed out|超时/i.test(String(e?.message ?? e)) ? onTimeout : null;
           } finally {
             clearTimeout(timer);
           }
@@ -870,12 +919,13 @@ class KeyboardService {
               productId: targetDevice.productId,
               appVersion: info?.appVersion,
               runModeVersion: info?.runModeVersion,
+              sessionRecovery: this.sdk.xshidFirmwareRecovery === true,
               protocolOk: protocol != null,
               configResponsive: !(info && features === timedOut),
             }));
             const { firmwareRecovery, configResponsive, reason, appVersion } = this.firmwareState;
             enrichDiagnostics(diagnostics, {
-              firmwareRecovery, configResponsive, reason, appVersion, protocolVersion: this.deviceProtocol,
+              session: sessionSnapshot(this.sdk), firmwareRecovery, configResponsive, reason, appVersion, protocolVersion: this.deviceProtocol,
             });
             if (!isFirmwareConfigReady(this.firmwareState)) {
               enrichDiagnostics(diagnostics, { readback: 'done', readbackStage: 'firmware-probe' });
@@ -964,6 +1014,7 @@ class KeyboardService {
               matrixKeyCount: matrixKeys?.length ?? null,
               profile: { id: this.deviceProfile?.id ?? null, name: this.deviceProfile?.name ?? null },
               lighting,
+              session: sessionSnapshot(this.sdk),
               readback: 'done',
             });
             logDiagnostics('回读完成', diagnostics);
@@ -971,8 +1022,15 @@ class KeyboardService {
             this.emitChange();
           } catch (bgErr) {
             if (stale('error')) return;
+            if (bgErr instanceof AuthenticationError) {
+              this.firmwareState = Object.freeze(classifyFirmwareState({
+                appVersion: this.deviceInfo?.appVersion, authenticationError: bgErr.message,
+              }));
+              enrichDiagnostics(diagnostics, this.firmwareState);
+              this.emitChange();
+            }
             enrichDiagnostics(diagnostics, {
-              readback: 'error',
+              session: sessionSnapshot(this.sdk), readback: 'error',
               readbackError: String(bgErr?.message || bgErr),
             });
             logDiagnostics('回读中断', diagnostics);
@@ -983,10 +1041,15 @@ class KeyboardService {
         return true;
       }
     } catch (error) {
+      if (attempt !== this._connectAttempt) return false;
       console.error('[SparkLink HID] 连接失败:', error);
-      this._clearAllSdkQueues();
+      this._resetDeviceHandle();
+      this.emitChange();
     } finally {
-      this.isConnecting = false;
+      if (this._connectAttempt === attempt) {
+        this._connectAttempt = null;
+        this.isConnecting = false;
+      }
     }
     return false;
   }
@@ -2405,6 +2468,8 @@ class KeyboardService {
 
   // 关闭当前设备连接
   async closeDevice() {
+    this._connectAttempt = null;
+    this._connectionToken = null;
     try {
       if (this.sdk?.closeDevice) {
         await this.sdk.closeDevice().catch(() => {});
@@ -2423,6 +2488,8 @@ class KeyboardService {
     this.isResettingRate = true;
 
     // 1. 彻底释放旧的死句柄与死锁队列，确保 Windows HID 底层释放句柄
+    this._connectionToken = null;
+    await stopSparkLinkSession(this.sdk);
     this._clearAllSdkQueues();
     try {
       if (this.device && this.device.opened) {
