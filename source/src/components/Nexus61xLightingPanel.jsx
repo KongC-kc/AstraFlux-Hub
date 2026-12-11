@@ -139,6 +139,7 @@ function LightingSession({ session, isCurrent, isReadOnly }) {
     if (!current()) return null;
     let capabilities = null;
     let enabled = null;
+    let bottomSync = null;
     let error = null;
     try {
       capabilities = knownCapabilities === undefined ? await keyboardService.getNexus61xLightingCapabilities() : knownCapabilities;
@@ -148,9 +149,14 @@ function LightingSession({ session, isCurrent, isReadOnly }) {
         if (typeof result?.enabled !== 'boolean') throw new Error('设备未返回双灯异色开关状态');
         enabled = result.enabled;
       }
+      if (!current()) return null;
+      // 底灯同步主键盘（真机验证）：开启时底灯带实时镜像主键盘灯色，关闭时显示底灯带自身的灯效。
+      const sync = await keyboardService.getNexus61xBottomSync();
+      if (typeof sync?.enabled !== 'boolean') throw new Error('设备未返回底灯同步状态');
+      bottomSync = sync.enabled;
     } catch (cause) { error = describeError(cause); }
     if (!current()) return null;
-    const status = { capabilities, enabled, error };
+    const status = { capabilities, enabled, bottomSync, error };
     setProbe(status);
     return status;
   }, []);
@@ -248,6 +254,19 @@ function LightingSession({ session, isCurrent, isReadOnly }) {
     });
   }
 
+  function toggleBottomSync() {
+    if (typeof probe?.bottomSync !== 'boolean') return;
+    const enabled = !probe.bottomSync;
+    return run('切换底灯同步', true, async () => {
+      let result;
+      let status;
+      try { result = await keyboardService.setNexus61xBottomSyncEnabled(enabled); }
+      finally { status = await refreshStatus(isCurrent); }
+      if (isCurrent() && (result?.enabled !== enabled || status?.bottomSync !== enabled)) throw new Error('开关回读与请求不一致');
+      return enabled ? '底灯带已跟随主键盘' : '底灯带已改用自身灯效';
+    });
+  }
+
   function applySolid() {
     return run('应用上下灯位颜色', true, async () => {
       setSnapshot(null);
@@ -284,6 +303,9 @@ function LightingSession({ session, isCurrent, isReadOnly }) {
         <div className={groupClass}>
           <label className="inline-flex items-center gap-1"><input type="checkbox" role="switch" checked={probe?.enabled === true}
             disabled={!canWrite || typeof probe?.enabled !== 'boolean'} onChange={toggleDualColor} />双灯异色</label>
+          <label className="inline-flex items-center gap-1" title="开启：底灯带实时显示主键盘的灯色；关闭：底灯带显示自身灯效">
+            <input type="checkbox" role="switch" checked={probe?.bottomSync === true}
+              disabled={!canWrite || typeof probe?.bottomSync !== 'boolean'} onChange={toggleBottomSync} />底灯同步主键盘</label>
           <button type="button" className={buttonClass} disabled={!canRead} onClick={readState}>读取下灯状态</button>
         </div>
         {canWrite && !canWriteLower && <p>开启并确认双灯异色后，可单独写入下灯参数。</p>}
@@ -322,7 +344,7 @@ function LightingSession({ session, isCurrent, isReadOnly }) {
           <ColorField label="上灯位颜色" color={upper} onChange={setUpper} />
           <ColorField label="下灯位颜色" color={lower} onChange={setLower} />
           <button type="button" className={buttonClass} disabled={!canWrite} onClick={applySolid}>应用上下灯位颜色</button>
-          <p>当前为全局纯色；逐键映射需真机回读后再细化</p>
+          <p>当前为全局纯色，按设备的灯位地址写入，五排按键全部覆盖。底灯同步开启时，底灯带会跟随上灯位颜色。</p>
         </fieldset>
       </div>}
     </section>

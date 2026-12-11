@@ -61,12 +61,16 @@ test('61X panel routes state, verified settings, switch and combined solid color
   for (const method of [
     'getNexus61xLightingCapabilities', 'getLowerLightingState', 'getNexus61xDualColorState',
     'setNexus61xDualColorEnabled', 'applyNexus61xDualColorSolid', 'subscribe',
+    'getNexus61xBottomSync', 'setNexus61xBottomSyncEnabled',
     'getLowerLightingBase', 'getLowerLightingPalette', 'getLowerLightingCorrection',
     'setLowerLightingBase', 'setLowerLightingPalette', 'setLowerLightingCorrection',
   ]) assert.ok(text.includes(`keyboardService.${method}(`), method);
   assert.match(text, /applyNexus61xDualColorSolid\(\{ upperColor: upper, lowerColor: lower, enableDualColor: true \}\)/);
   assert.match(text, /onClick=\{applySolid\}>应用上下灯位颜色/);
   assert.match(text, /setNexus61xDualColorEnabled\(enabled\)[\s\S]*?await refreshStatus\(isCurrent\)/);
+  // 底灯同步主键盘：真机验证开启时底灯带镜像主键盘灯色，关闭时显示自身灯效；开关同样写后回读
+  assert.match(text, /role="switch" checked=\{probe\?\.bottomSync === true\}\s+disabled=\{!canWrite \|\| typeof probe\?\.bottomSync !== 'boolean'\} onChange=\{toggleBottomSync\} \/>底灯同步主键盘/);
+  assert.match(text, /setNexus61xBottomSyncEnabled\(enabled\)[\s\S]*?await refreshStatus\(isCurrent\)/);
   for (const gate of ['keyboardService.readOnly', 'state.readOnly', 'caps?.version === 2', 'disabled={!canWrite', 'live.current === session']) {
     assert.ok(text.includes(gate), gate);
   }
