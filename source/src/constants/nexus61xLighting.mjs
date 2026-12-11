@@ -7,15 +7,15 @@
  * （`this.sdk.sendCustomProtocol`），写方法在 service 层经只读门控拦截。
  *
  * ── 重要安全边界 ──
- * 真机 `$r` 能力回读（`parseCapabilities`）确认 `dualColorEnabled` 之前，任何调用方都不得据
- * 这些编码函数向下灯位写入真实设备。下灯网格 6×14 = 84 灯位，与 61 键物理矩阵的映射关系
- * （`customMatrix` / `lightingPositions`）属真机验证项，本模块不实现该映射。
+ * `$r` 能力回读的 `dualColorEnabled` 是开关当前值。下灯网格 6×14 = 84 灯位，
+ * 与 61 键物理矩阵的映射关系（`customMatrix` / `lightingPositions`）属真机验证项。
  *
- * 命令帧（64 字节）：
- *   [0x0A, 0x01, lamp, 0x06, 0x01, sub, packet] + payload（自第 7 字节起，≤ 56 字节）
- *   lamp ∈ {1=上灯, 2=下灯}；sub ∈ 0..5（0=base, 1=palette, 2=correction, 3=saved, 4=display, 5=capabilities）
- *   packet：仅 sub∈{3,4} 可为 0..5，否则必须 0；下灯（lamp=2）不支持 sub∈{4,5}。
- * 应答校验：长度 64、前 7 字节回显、byte[63] 状态码为 0；下灯且有 payload 时回显 payload。
+ * 下灯命令帧（64 字节）：
+ *   [0x0A, 0x01, rw, 0x06, 0x01, sub, packet] + payload（自第 7 字节起，≤ 56 字节）
+ *   rw ∈ {1=读, 2=写}；sub ∈ 0..5（0=base, 1=palette, 2=correction, 3=saved, 4=display, 5=capabilities）
+ *   packet：仅 sub∈{3,4} 可为 0..5，否则必须 0；sub∈{4,5} 只读。
+ * 应答校验：长度 64、前 7 字节回显、byte[63] 状态码为 0；写入且有 payload 时回显 payload。
+ * Aura 命令使用 [0x0A, 0x01, rw, id] 四字节帧头，其应答独立解析。
  */
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -25,9 +25,13 @@
 /** 私有下灯命令的首字节（`sendCustomProtocol` 载荷的 command byte）。 */
 export const NEXUS61X_LOWER_LAMP_CMD = 0x0a;
 
-/** lamp 字段取值。 */
-export const LAMP_UPPER = 1;
-export const LAMP_LOWER = 2;
+/** 下灯及 Aura 命令的读写方向，不是上下灯区域编号。 */
+export const LAMP_RW_READ = 1;
+export const LAMP_RW_WRITE = 2;
+/** @deprecated 误导性旧名。请改用 LAMP_RW_READ。 */
+export const LAMP_UPPER = LAMP_RW_READ;
+/** @deprecated 误导性旧名。请改用 LAMP_RW_WRITE。 */
+export const LAMP_LOWER = LAMP_RW_WRITE;
 
 /** 子功能（sub）取值。 */
 export const SUBF_BASE = 0;
@@ -78,7 +82,8 @@ export const NEXUS61X_LIGHTING_ERROR_CODES = Object.freeze({
   INVALID_REPLY_LENGTH: 'INVALID_REPLY_LENGTH',
   REPLY_MISMATCH: 'REPLY_MISMATCH',
   STATUS_ERROR: 'STATUS_ERROR',
-  INVALID_LAMP: 'INVALID_LAMP',
+  INVALID_RW: 'INVALID_RW',
+  INVALID_AURA_ID: 'INVALID_AURA_ID',
   INVALID_SUB: 'INVALID_SUB',
   INVALID_PACKET: 'INVALID_PACKET',
   UNSUPPORTED_SUB: 'UNSUPPORTED_SUB',
@@ -88,6 +93,7 @@ export const NEXUS61X_LIGHTING_ERROR_CODES = Object.freeze({
   INVALID_PALETTE: 'INVALID_PALETTE',
   INVALID_CORRECTION: 'INVALID_CORRECTION',
   INVALID_CUSTOM_PACKET: 'INVALID_CUSTOM_PACKET',
+  INVALID_DISPLAY_PACKET: 'INVALID_DISPLAY_PACKET',
 });
 
 /**
@@ -149,40 +155,37 @@ function requireBytes(raw, length, label, code) {
  * 注意：必须先校验原始值再落位，不能先 `Uint8Array.from`（会把 256/1.5 静默截断/取整）。
  * 数组、TypedArray、DataView、ArrayBuffer、可迭代对象均可。
  */
-function toPayloadBytes(payload) {
-  if (payload == null) return [];
-  let values;
-  if (ArrayBuffer.isView(payload)) {
-    values = Array.from(new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength));
+function toPayloadBytes(payload, maxLength) {
+  let input = payload;
+  if (payload instanceof DataView) {
+    input = new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength);
   } else if (payload instanceof ArrayBuffer) {
-    values = Array.from(new Uint8Array(payload));
-  } else if (Array.isArray(payload)) {
-    values = payload;
-  } else if (typeof payload[Symbol.iterator] === 'function' && typeof payload !== 'string') {
-    values = Array.from(payload);
-  } else {
-    throw new Nexus61xLightingError('payload 必须是字节数组或可迭代的 0..255 整数', {
-      code: 'INVALID_PAYLOAD',
-      details: { payload: typeof payload },
-    });
+    input = new Uint8Array(payload);
   }
-  return values.map((value) => {
-    const n = Number(value);
-    if (!Number.isInteger(n) || n < 0 || n > 255) {
-      throw new Nexus61xLightingError('payload 字节必须是 0..255 的整数', {
-        code: 'INVALID_PAYLOAD',
-        details: { value },
+  if (typeof input === 'string' || typeof input?.[Symbol.iterator] !== 'function') {
+    throw new Nexus61xLightingError('payload 必须是可迭代的 0..255 整数', { code: 'INVALID_PAYLOAD' });
+  }
+  const bytes = [];
+  for (const value of input) {
+    if (bytes.length === maxLength) {
+      throw new Nexus61xLightingError(`payload 不得超过 ${maxLength} 字节`, {
+        code: 'INVALID_PAYLOAD', details: { maxLength },
       });
     }
-    return n;
-  });
+    if (!Number.isInteger(value) || value < 0 || value > 255) {
+      throw new Nexus61xLightingError('payload 字节必须是 0..255 的整数', {
+        code: 'INVALID_PAYLOAD', details: { index: bytes.length, value },
+      });
+    }
+    bytes.push(value);
+  }
+  return bytes;
 }
 
-function assertLamp(lamp) {
-  if (lamp !== LAMP_UPPER && lamp !== LAMP_LOWER) {
-    throw new Nexus61xLightingError(`lamp 必须是 ${LAMP_UPPER}（上灯）或 ${LAMP_LOWER}（下灯）`, {
-      code: 'INVALID_LAMP',
-      details: { lamp },
+function assertRw(rw) {
+  if (rw !== LAMP_RW_READ && rw !== LAMP_RW_WRITE) {
+    throw new Nexus61xLightingError('rw 必须是 1（读）或 2（写）', {
+      code: 'INVALID_RW', details: { rw },
     });
   }
 }
@@ -207,51 +210,34 @@ function isPacketSub(sub) {
 
 /**
  * 构造 64 字节下灯命令帧。
- * @param {{ lamp: 1|2, sub: 0..5, packet?: number, payload?: number[]|Uint8Array }} [options]
- *   - lamp：1=上灯（查询用），2=下灯（base/palette/correction/saved 读写）
+ * @param {{ rw: 1|2, sub: number, packet?: number, payload?: number[]|Uint8Array }} options
+ *   - rw：1=读，2=写
  *   - sub：子功能（SUBF_*）
  *   - packet：仅 sub∈{3,4} 可为 0..5，否则必须 0
  *   - payload：≤ 56 字节，每字节 0..255；读取时省略（空）
- * 严格校验与官方协议一致；非法即抛 `Nexus61xLightingError`。
  */
-export function buildLowerLampQuery({ lamp, sub, packet = 0, payload = [] } = {}) {
-  assertLamp(lamp);
+export function buildLowerLampQuery({ rw, sub, packet = 0, payload = [] } = {}) {
+  assertRw(rw);
   assertSub(sub);
-
-  const payloadBytes = toPayloadBytes(payload);
-  if (payloadBytes.length > NEXUS61X_LIGHTING_PAYLOAD_LENGTH) {
-    throw new Nexus61xLightingError(
-      `payload 不得超过 ${NEXUS61X_LIGHTING_PAYLOAD_LENGTH} 字节`,
-      { code: 'INVALID_PAYLOAD', details: { payloadLength: payloadBytes.length } },
-    );
-  }
+  const payloadBytes = toPayloadBytes(payload, NEXUS61X_LIGHTING_PAYLOAD_LENGTH);
 
   const maxPacket = isPacketSub(sub) ? 5 : 0;
-  const packetIndex = Number(packet);
-  if (!Number.isInteger(packetIndex) || packetIndex < 0 || packetIndex > maxPacket) {
+  if (!Number.isInteger(packet) || packet < 0 || packet > maxPacket) {
     throw new Nexus61xLightingError(
       `packet 必须是 0..${maxPacket} 的整数（sub=${sub}）`,
       { code: 'INVALID_PACKET', details: { packet, sub, maxPacket } },
     );
   }
 
-  if (lamp === LAMP_LOWER && (sub === SUBF_DISPLAY || sub === SUBF_CAPABILITIES)) {
-    throw new Nexus61xLightingError('下灯（lamp=2）不支持 display（sub=4）/ capabilities（sub=5）', {
+  if (rw === LAMP_RW_WRITE && (sub === SUBF_DISPLAY || sub === SUBF_CAPABILITIES)) {
+    throw new Nexus61xLightingError('display（sub=4）和 capabilities（sub=5）只支持读取', {
       code: 'UNSUPPORTED_SUB',
-      details: { lamp, sub },
+      details: { rw, sub },
     });
   }
 
   const request = new Uint8Array(NEXUS61X_LIGHTING_FRAME_LENGTH);
-  request.set([
-    NEXUS61X_LOWER_LAMP_CMD,
-    0x01,
-    lamp,
-    0x06,
-    0x01,
-    sub,
-    packetIndex,
-  ]);
+  request.set([NEXUS61X_LOWER_LAMP_CMD, 0x01, rw, 0x06, 0x01, sub, packet]);
   request.set(payloadBytes, NEXUS61X_LIGHTING_HEADER_LENGTH);
   return request;
 }
@@ -263,7 +249,7 @@ export function buildLowerLampQuery({ lamp, sub, packet = 0, payload = [] } = {}
  * @param {number} [payloadLength=0] 写入时传入请求 payload 长度以启用回显校验；读取时省略（0）
  * @returns {Uint8Array} `slice(7, 63)`（56 字节有效载荷）
  *
- * 校验：长度 64、前 7 字节回显、byte[63] 状态码为 0；`lamp===2` 且有 payload 时，
+ * 校验：长度 64、前 7 字节回显、byte[63] 状态码为 0；写入且有 payload 时，
  * 应答 byte[7..] 必须回显 payload（设备确认写入）。
  */
 export function parseLowerLampReply(reply, request, payloadLength = 0) {
@@ -293,10 +279,13 @@ export function parseLowerLampReply(reply, request, payloadLength = 0) {
     );
   }
 
-  const lamp = requestBytes[2];
-  const length = Number.isInteger(payloadLength) && payloadLength >= 0 ? payloadLength : 0;
-  if (lamp === LAMP_LOWER && length > 0) {
-    for (let index = 0; index < length && index < NEXUS61X_LIGHTING_PAYLOAD_LENGTH; index += 1) {
+  if (!Number.isInteger(payloadLength) || payloadLength < 0 || payloadLength > NEXUS61X_LIGHTING_PAYLOAD_LENGTH) {
+    throw new Nexus61xLightingError('payloadLength 必须是 0..56 的整数', {
+      code: 'INVALID_PAYLOAD', details: { payloadLength },
+    });
+  }
+  if (requestBytes[2] === LAMP_RW_WRITE) {
+    for (let index = 0; index < payloadLength; index += 1) {
       const offset = NEXUS61X_LIGHTING_HEADER_LENGTH + index;
       if (bytes[offset] !== requestBytes[offset]) {
         throw new Nexus61xLightingError(`下灯 payload 回显第 ${index} 字节不一致（设备未确认写入）`, {
@@ -311,6 +300,59 @@ export function parseLowerLampReply(reply, request, payloadLength = 0) {
     NEXUS61X_LIGHTING_HEADER_LENGTH,
     NEXUS61X_LIGHTING_FRAME_LENGTH - 1,
   );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Aura 通用命令与双灯开关（id=5）
+// ─────────────────────────────────────────────────────────────────────────────
+
+function auraHeader(rw, id) {
+  assertRw(rw);
+  if (!Number.isInteger(id) || id < 0 || id > 6) {
+    throw new Nexus61xLightingError('Aura id 必须是 0..6 的整数', {
+      code: 'INVALID_AURA_ID', details: { id },
+    });
+  }
+  return [0x0a, 0x01, rw, id];
+}
+
+/** 四字节帧头后跟最多 60 个 payload 字节，填零到 64 字节。 */
+export function buildAuraCommand({ rw, id, payload = [] } = {}) {
+  const header = auraHeader(rw, id);
+  const request = new Uint8Array(NEXUS61X_LIGHTING_FRAME_LENGTH);
+  request.set(header);
+  request.set(toPayloadBytes(payload, request.length - header.length), header.length);
+  return request;
+}
+
+/** Aura 应答长度可变，仅检查至少 5 字节与四字节帧头；不套用下灯 byte[63] 状态码。 */
+export function parseAuraReply(reply, { rw, id } = {}) {
+  const header = auraHeader(rw, id);
+  const bytes = normalizeNexus61xLightingReply(reply);
+  if (bytes.length < 5) {
+    throw new Nexus61xLightingError('Aura 应答至少需要 5 字节', {
+      code: 'INVALID_REPLY_LENGTH', details: { byteLength: bytes.length, minLength: 5 },
+    });
+  }
+  for (const [index, expected] of header.entries()) {
+    if (bytes[index] !== expected) {
+      throw new Nexus61xLightingError(`Aura 应答第 ${index} 字节与请求不一致`, {
+        code: 'REPLY_MISMATCH', details: { index, expected, actual: bytes[index] },
+      });
+    }
+  }
+  return bytes;
+}
+
+/** 只有 id=5 的读应答包含开关状态：byte[4] === 1 表示开启。 */
+export function decodeDualColorState(reply) {
+  const bytes = parseAuraReply(reply, { rw: LAMP_RW_READ, id: 5 });
+  if (bytes.length < 13) {
+    throw new Nexus61xLightingError('Aura 双灯开关回读至少需要 13 字节', {
+      code: 'INVALID_REPLY_LENGTH', details: { byteLength: bytes.length, minLength: 13 },
+    });
+  }
+  return { enabled: bytes[4] === 1 };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -422,10 +464,10 @@ function assertInRange(value, min, max, name, code) {
  */
 export function encodeLowerBase(
   { open = 0, mode = 0, luminance = 0, speed = 0, direction = 0, selectStaticColor = 0 } = {},
-  maxEffects = 20,
+  maxEffects = 21,
 ) {
-  if (!Number.isInteger(maxEffects) || maxEffects < 1) {
-    throw new Nexus61xLightingError('maxEffects 必须是正整数', {
+  if (!Number.isInteger(maxEffects) || maxEffects < 1 || maxEffects > 21) {
+    throw new Nexus61xLightingError('maxEffects 必须是 1..21 的整数', {
       code: 'INVALID_BASE',
       details: { maxEffects },
     });
@@ -509,7 +551,7 @@ export function decodeCorrection(bytes3) {
 }
 
 /**
- * saved/display 逐灯自定义包编码（`di` 中 palette 之外的部分）：
+ * saved 逐灯自定义包编码（`di` 中 palette 之外的部分）：
  * 14 色 × 4 字节 `[B,G,R,isCustom?255:0]` = 56 字节（共 6 包，84 灯位）。
  */
 export function encodeCustomPacket(colors14) {
@@ -549,6 +591,16 @@ export function decodeCustomPacket(bytes56) {
       });
     }
     colors.push({ R: b[offset + 2], G: b[offset + 1], B: b[offset], isCustom: flag === 255 });
+  }
+  return colors;
+}
+
+/** display 区的 [B,G,R,flag] 不同于 saved，flag 是原始字节，不推断为 isCustom。 */
+export function decodeDisplayPacket(bytes56) {
+  const bytes = requireBytes(bytes56, NEXUS61X_LIGHTING_PAYLOAD_LENGTH, 'display 载荷', 'INVALID_DISPLAY_PACKET');
+  const colors = [];
+  for (let offset = 0; offset < bytes.length; offset += 4) {
+    colors.push({ R: bytes[offset + 2], G: bytes[offset + 1], B: bytes[offset], flag: bytes[offset + 3] });
   }
   return colors;
 }

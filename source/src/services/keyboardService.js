@@ -18,8 +18,13 @@ import { classifyFirmwareState, isFirmwareConfigReady } from '../constants/firmw
 import { isNexus61XDevice } from '../constants/nexus61x.mjs';
 // NEXUS61X 下灯（上下灯位独立调色）纯逻辑编解码：真机 `$r` 能力回读确认前不得用于写入
 import {
-  LAMP_LOWER,
-  LAMP_UPPER,
+  LAMP_RW_READ,
+  LAMP_RW_WRITE,
+  NEXUS61X_LOWER_GRID,
+  SUBF_DISPLAY,
+  buildAuraCommand,
+  parseAuraReply,
+  decodeDualColorState,
   Nexus61xLightingError,
   SUBF_BASE,
   SUBF_CAPABILITIES,
@@ -27,6 +32,7 @@ import {
   SUBF_PALETTE,
   SUBF_SAVED,
   buildLowerLampQuery,
+  decodeDisplayPacket,
   decodeCustomPacket,
   decodeCorrection,
   decodeLowerBase,
@@ -42,7 +48,7 @@ import {
 import {
   DIAGNOSTICS_LOG_PREFIX,
   READ_ONLY_STORAGE_KEY,
-  assertWritable as assertWritableOrThrow,
+  READ_ONLY_ERROR_MESSAGE,
   buildDiagnostics,
   cloneDiagnostics,
   createConnectionToken,
@@ -53,6 +59,7 @@ import {
   installReadOnlyGuard,
   isCurrentConnectionToken,
   maskDeviceInfo,
+  notifyReadOnlyBlocked,
   parseReadOnlyFlag,
   resolveInitialReadOnly,
 } from './readOnlyGuard.mjs';
@@ -270,6 +277,26 @@ function logDiagnostics(label, diagnostics) {
   }
 }
 
+// SOCD 面板也会直接调用 SDK。保存原始发送函数，让两条调用路径进入同一个逐帧检查。
+const privateTransports = new WeakMap();
+
+function lightingSession(service) {
+  const { sdk, device, _connectionToken: token } = service;
+  return () => {
+    if (!sdk || !service.connected || service.sdk !== sdk || service.device !== device ||
+        service._connectionToken !== token || service._configReadsBlocked) {
+      throw new Nexus61xLightingError('设备配置会话不可用，请重新读取灯光', { code: 'NO_DEVICE' });
+    }
+  };
+}
+
+function solidSlot(color, isCustom = true) {
+  if (!['R', 'G', 'B'].every(key => Number.isInteger(color?.[key]) && color[key] >= 0 && color[key] <= 255)) {
+    throw new Nexus61xLightingError('单色需要 0..255 的 R、G、B 整数', { code: 'INVALID_CUSTOM_PACKET' });
+  }
+  return { R: color.R, G: color.G, B: color.B, isCustom };
+}
+
 class KeyboardService {
   constructor() {
     this.sdk = null;
@@ -319,6 +346,13 @@ class KeyboardService {
           usage: [SPARKLINK_USAGE, 0x01, 0x06],
           usagePage: [SPARKLINK_USAGE_PAGE, 0xffb0, 0xffa0, 0xff00, 65456, 1],
         });
+
+        const sdk = this.sdk;
+        if (typeof sdk.sendCustomProtocol === 'function') {
+          privateTransports.set(sdk, sdk.sendCustomProtocol.bind(sdk));
+          sdk.sendCustomProtocol = (frame, parseResult, timeout) =>
+            this._sendNexus61xPrivate(frame, { sdk, parseResult, timeout });
+        }
 
         // 核心修复：官方 SDK hidService.reconnection 存在严重缺陷
         // 官方代码仅在 isUpgrading 为 true 时才更新 this.device，普通热插拔/回报率重置时 this.device 保持旧的已关闭句柄，
@@ -412,8 +446,11 @@ class KeyboardService {
 
   // 供绕过 service 方法直接写设备的模块（如走 sdk.sendCustomProtocol 的 SOCD V2 面板）调用的契约：
   // 只读时抛出 [ReadOnly] 错误，否则返回 true。
-  assertWritable() {
-    assertWritableOrThrow(this.readOnly);
+  assertWritable(methodName = 'assertWritable') {
+    if (this.readOnly) {
+      notifyReadOnlyBlocked(methodName);
+      throw new Nexus61xLightingError(READ_ONLY_ERROR_MESSAGE, { code: 'READ_ONLY', step: methodName });
+    }
     return true;
   }
 
@@ -1543,6 +1580,22 @@ class KeyboardService {
     return await this.paramSave('HigherKey');
   }
 
+  // NEXUS61X：官方驱动只对 Performance / HigherKey / Layout / Macro 调 GFSParamSave，写灯光之后从不保存
+  // （nexusgame.cn 线上 bundle 逐字核对）。真机实测：连续的灯光保存命令之后设备停止应答配置命令。
+  // 因此 61X 上拒绝一切灯光保存（自动保存与 saveCustomLighting 都走这里），其余键盘保持上游行为。
+  _isNexus61xLightingPersist(key) {
+    if (key !== 'Lighting') return false;
+    try {
+      return isNexus61XDevice({
+        vendorId: this.device?.vendorId,
+        productId: this.device?.productId,
+        productName: this.deviceInfo?.name,
+      });
+    } catch (e) {
+      return false;
+    }
+  }
+
   // 统一持久化参数到板载 Flash 芯片 (与星闪官方协议严格对齐)
   async paramSave(type) {
     if (!this.sdk || !this.connected) return false;
@@ -1550,6 +1603,10 @@ class KeyboardService {
       if (typeof this.sdk.GFSParamSave === 'function') {
         // SDK 官方协议要求传入直接枚举字符串 (如 'HigherKey', 'Lighting', 'Performance')
         const key = typeof type === 'object' && type ? (type.key || type.type || 'All') : type;
+        if (this._isNexus61xLightingPersist(key)) {
+          console.warn(`[SparkLink HID] NEXUS61X：官方驱动不保存灯光参数，已跳过 GFSParamSave(${key})`);
+          return false;
+        }
         const res = await this.sdk.GFSParamSave(key);
         console.log(`[SparkLink HID] GFSParamSave(${key}) 成功写入板载 Flash:`, res);
         return res;
@@ -1906,7 +1963,7 @@ class KeyboardService {
         },
       });
       try {
-        if (typeof this.sdk.GFSParamSave === 'function') {
+        if (!this._isNexus61xLightingPersist('Lighting') && typeof this.sdk.GFSParamSave === 'function') {
           await this.sdk.GFSParamSave({ key: 'Lighting' });
         }
       } catch (e) { /* ignore */ }
@@ -1950,7 +2007,7 @@ class KeyboardService {
       });
 
       try {
-        if (typeof this.sdk.GFSParamSave === 'function') {
+        if (!this._isNexus61xLightingPersist('Lighting') && typeof this.sdk.GFSParamSave === 'function') {
           await this.sdk.GFSParamSave({ key: 'Lighting' });
         }
       } catch (e) { /* ignore */ }
@@ -1994,7 +2051,7 @@ class KeyboardService {
   // NEXUS61X 下灯（上下灯位独立调色）—— 纯逻辑编解码 + 传输注入
   // 协议见 src/constants/nexus61xLighting.mjs / nexus61x-research/EVIDENCE-lighting.md。
   // 写方法（set*）已进 readOnlyGuard.WRITE_METHOD_NAMES；读方法（get*）只做回读。
-  // 真机 `$r` 能力回读确认 dualColorEnabled 前，UI 不得据这些方法开放下灯写入。
+  // 能力版本 2 确认后可开启双灯异色；组合操作须先确认开关，再写下灯和上灯。
   // ─────────────────────────────────────────────────────────────────────────────
 
   // 只读双灯能力探测摘要（供后台回读并入诊断；只读，绝不触发任何写）
@@ -2013,165 +2070,217 @@ class KeyboardService {
       }));
     } catch (e) {}
     try { lowerLampCapabilities = await this.getNexus61xLightingCapabilities(); } catch (e) {}
-    return { isDoubleLighting, areas, lowerLampCapabilities };
+    let dualColor = null;
+    try { dualColor = await this.getNexus61xDualColorState(); } catch (e) {}
+    return { isDoubleLighting, areas, lowerLampCapabilities, dualColor };
   }
 
-  // 读取下灯能力（`Qr t=1 n=5` → parseCapabilities）。失败返回 null。
+  // 唯一私有帧出口：不相信调用方的 rw 或方法名，只检查即将交给 SDK 的帧。
+  async _sendNexus61xPrivate(request, { sdk = this.sdk, methodName, parseResult, timeout } = {}) {
+    // SDK 接收 Uint8Array。先复制再判形态，避免排队期间调用方复用缓冲区。
+    const frame = Uint8Array.from(request);
+    if (!frame.length) throw new Nexus61xLightingError('私有命令帧为空', { code: 'INVALID_PAYLOAD' });
+    const auraWrite = frame[0] === 0x0a && frame[1] === 1 && frame[2] === LAMP_RW_WRITE;
+    const socdWrite = frame[0] === 6 && frame[1] === 2;
+    if (auraWrite || socdWrite) this.assertWritable(methodName ?? (socdWrite ? 'SOCD V2 写入/清除' : 'Aura 写入'));
+    if (!sdk || sdk !== this.sdk || typeof sdk.sendCustomProtocol !== 'function') {
+      throw new Nexus61xLightingError('设备传输不可用', { code: 'NO_DEVICE', step: methodName });
+    }
+    const send = privateTransports.get(sdk) ?? sdk.sendCustomProtocol;
+    return send.call(sdk, frame, parseResult, timeout);
+  }
+
+  async _lowerBlock(rw, sub, methodName, packet = 0, payload = []) {
+    const current = lightingSession(this);
+    current();
+    const frame = buildLowerLampQuery({ rw, sub, packet, payload });
+    try {
+      const reply = await this._sendNexus61xPrivate(frame, { methodName, timeout: 1000 });
+      current();
+      return parseLowerLampReply(reply, frame, payload.length);
+    } catch (cause) {
+      if (cause instanceof Nexus61xLightingError) throw cause;
+      throw new Nexus61xLightingError(`下灯通信失败：${cause?.message ?? cause}`, { code: 'TRANSPORT', step: methodName, cause });
+    }
+  }
+
+  // 保持旧读接口契约：失败返回 null，不用默认值代替真实回读。
+  async _readLower(sub, methodName, decode, packet = 0) {
+    if (!this.connected || !this.sdk || this._configReadsBlocked) return null;
+    try {
+      return decode(await this._lowerBlock(LAMP_RW_READ, sub, methodName, packet));
+    } catch (err) {
+      console.warn(`[SparkLink HID] ${methodName} 读取失败:`, err);
+      return null;
+    }
+  }
+
   async getNexus61xLightingCapabilities() {
-    if (!this.sdk || !this.connected || this._configReadsBlocked) return null;
-    try {
-      if (typeof this.sdk.sendCustomProtocol !== 'function') return null;
-      const request = buildLowerLampQuery({ lamp: LAMP_UPPER, sub: SUBF_CAPABILITIES });
-      const reply = await this.sdk.sendCustomProtocol(request, undefined, 1000);
-      return parseCapabilities(parseLowerLampReply(reply, request));
-    } catch (e) {
-      console.warn('[SparkLink HID] 读取 NEXUS61X 下灯能力失败:', e);
-      return null;
-    }
+    return this._readLower(SUBF_CAPABILITIES, 'getNexus61xLightingCapabilities', parseCapabilities);
   }
 
-  // 读取下灯 base（`Qr t=2 n=0`）→ { open, mode, luminance, speed, direction, selectStaticColor }。失败返回 null。
   async getLowerLightingBase() {
-    if (!this.sdk || !this.connected || this._configReadsBlocked) return null;
-    try {
-      if (typeof this.sdk.sendCustomProtocol !== 'function') return null;
-      const request = buildLowerLampQuery({ lamp: LAMP_LOWER, sub: SUBF_BASE });
-      const reply = await this.sdk.sendCustomProtocol(request, undefined, 1000);
-      return decodeLowerBase(parseLowerLampReply(reply, request).slice(0, 6));
-    } catch (e) {
-      console.warn('[SparkLink HID] 读取 NEXUS61X 下灯 base 失败:', e);
-      return null;
-    }
+    return this._readLower(SUBF_BASE, 'getLowerLightingBase', b => decodeLowerBase(b.slice(0, 6)));
   }
 
-  // 读取下灯 palette（`Qr t=2 n=1`）→ 8 色 [{R,G,B}]。失败返回 null。
   async getLowerLightingPalette() {
-    if (!this.sdk || !this.connected || this._configReadsBlocked) return null;
-    try {
-      if (typeof this.sdk.sendCustomProtocol !== 'function') return null;
-      const request = buildLowerLampQuery({ lamp: LAMP_LOWER, sub: SUBF_PALETTE });
-      const reply = await this.sdk.sendCustomProtocol(request, undefined, 1000);
-      return decodePalette(parseLowerLampReply(reply, request).slice(0, 32));
-    } catch (e) {
-      console.warn('[SparkLink HID] 读取 NEXUS61X 下灯 palette 失败:', e);
-      return null;
-    }
+    return this._readLower(SUBF_PALETTE, 'getLowerLightingPalette', b => decodePalette(b.slice(0, 32)));
   }
 
-  // 读取下灯色偏校正（`Qr t=2 n=2`）→ {R,G,B}。失败返回 null。
   async getLowerLightingCorrection() {
-    if (!this.sdk || !this.connected || this._configReadsBlocked) return null;
-    try {
-      if (typeof this.sdk.sendCustomProtocol !== 'function') return null;
-      const request = buildLowerLampQuery({ lamp: LAMP_LOWER, sub: SUBF_CORRECTION });
-      const reply = await this.sdk.sendCustomProtocol(request, undefined, 1000);
-      return decodeCorrection(parseLowerLampReply(reply, request).slice(0, 3));
-    } catch (e) {
-      console.warn('[SparkLink HID] 读取 NEXUS61X 下灯 correction 失败:', e);
-      return null;
-    }
+    return this._readLower(SUBF_CORRECTION, 'getLowerLightingCorrection', b => decodeCorrection(b.slice(0, 3)));
   }
 
-  // 读取下灯逐灯自定义包（`Qr t=2 n=3`，packet 0..5）→ 14 色 [{R,G,B,isCustom}]。失败返回 null。
   async getLowerLightingSaved(packet = 0) {
-    if (!this.sdk || !this.connected || this._configReadsBlocked) return null;
-    try {
-      if (typeof this.sdk.sendCustomProtocol !== 'function') return null;
-      const request = buildLowerLampQuery({ lamp: LAMP_LOWER, sub: SUBF_SAVED, packet });
-      const reply = await this.sdk.sendCustomProtocol(request, undefined, 1000);
-      return decodeCustomPacket(parseLowerLampReply(reply, request));
-    } catch (e) {
-      console.warn(`[SparkLink HID] 读取 NEXUS61X 下灯 saved 包 ${packet} 失败:`, e);
-      return null;
-    }
+    return this._readLower(SUBF_SAVED, 'getLowerLightingSaved', decodeCustomPacket, packet);
   }
 
-  // 写入下灯 base（`Qr t=2 n=0`，payload = encodeLowerBase）。下灯协议自带写入确认（回显），不调 GFSParamSave。
-  // 成功返回 { ok: true, base }；校验/回显/状态码错误抛 Nexus61xLightingError；只读时由守卫返回 false。
-  async setLowerLightingBase({ open, mode, luminance, speed, direction, selectStaticColor } = {}) {
-    if (!this.sdk || !this.connected) {
-      throw new Nexus61xLightingError('NEXUS61X 下灯 base 写入需要已连接的设备', { code: 'NO_DEVICE', step: 'setLowerLightingBase' });
-    }
-    try {
-      const payload = encodeLowerBase({ open, mode, luminance, speed, direction, selectStaticColor });
-      const request = buildLowerLampQuery({ lamp: LAMP_LOWER, sub: SUBF_BASE, payload });
-      const reply = await this.sdk.sendCustomProtocol(request, undefined, 1000);
-      const bytes = parseLowerLampReply(reply, request, payload.length);
-      return { ok: true, base: decodeLowerBase(bytes.slice(0, 6)), raw: bytes };
-    } catch (err) {
-      if (err instanceof Nexus61xLightingError) throw err;
-      throw new Nexus61xLightingError(`NEXUS61X 下灯 base 写入失败: ${err?.message || err}`, {
-        code: 'TRANSPORT', step: 'setLowerLightingBase', cause: err,
-      });
-    }
+  async getLowerLightingDisplay(packet = 0) {
+    return this._readLower(SUBF_DISPLAY, 'getLowerLightingDisplay', decodeDisplayPacket, packet);
   }
 
-  // 写入下灯 palette（`Qr t=2 n=1`，payload = encodePalette）。成功返回 { ok: true, palette }。
+  async getLowerLightingState() {
+    const current = lightingSession(this);
+    const capabilities = await this.getNexus61xLightingCapabilities();
+    if (!capabilities) return null;
+    const read = async (fn) => {
+      current();
+      const result = await fn();
+      current();
+      if (result == null) throw new Nexus61xLightingError('下灯状态读取不完整，请刷新灯光', { code: 'NO_REPLY' });
+      return result;
+    };
+    const base = await read(() => this.getLowerLightingBase());
+    const palette = await read(() => this.getLowerLightingPalette());
+    const correction = await read(() => this.getLowerLightingCorrection());
+    const saved = [], display = [];
+    for (let i = 0; i < capabilities.packets; i++) saved.push(await read(() => this.getLowerLightingSaved(i)));
+    for (let i = 0; i < capabilities.packets; i++) display.push(await read(() => this.getLowerLightingDisplay(i)));
+    return { capabilities, base, palette, correction, saved, display };
+  }
+
+  async setLowerLightingBase(base) {
+    const raw = await this._lowerBlock(LAMP_RW_WRITE, SUBF_BASE, 'setLowerLightingBase', 0, encodeLowerBase(base));
+    return { ok: true, base: decodeLowerBase(raw.slice(0, 6)), raw };
+  }
+
   async setLowerLightingPalette(colors8) {
-    if (!this.sdk || !this.connected) {
-      throw new Nexus61xLightingError('NEXUS61X 下灯 palette 写入需要已连接的设备', { code: 'NO_DEVICE', step: 'setLowerLightingPalette' });
-    }
-    try {
-      const payload = encodePalette(colors8);
-      const request = buildLowerLampQuery({ lamp: LAMP_LOWER, sub: SUBF_PALETTE, payload });
-      const reply = await this.sdk.sendCustomProtocol(request, undefined, 1000);
-      const bytes = parseLowerLampReply(reply, request, payload.length);
-      return { ok: true, palette: decodePalette(bytes.slice(0, 32)), raw: bytes };
-    } catch (err) {
-      if (err instanceof Nexus61xLightingError) throw err;
-      throw new Nexus61xLightingError(`NEXUS61X 下灯 palette 写入失败: ${err?.message || err}`, {
-        code: 'TRANSPORT', step: 'setLowerLightingPalette', cause: err,
-      });
-    }
+    const raw = await this._lowerBlock(LAMP_RW_WRITE, SUBF_PALETTE, 'setLowerLightingPalette', 0, encodePalette(colors8));
+    return { ok: true, palette: decodePalette(raw.slice(0, 32)), raw };
   }
 
-  // 写入下灯色偏校正（`Qr t=2 n=2`，payload = encodeCorrection）。成功返回 { ok: true, correction }。
-  async setLowerLightingCorrection({ R, G, B } = {}) {
-    if (!this.sdk || !this.connected) {
-      throw new Nexus61xLightingError('NEXUS61X 下灯 correction 写入需要已连接的设备', { code: 'NO_DEVICE', step: 'setLowerLightingCorrection' });
-    }
-    try {
-      const payload = encodeCorrection({ R, G, B });
-      const request = buildLowerLampQuery({ lamp: LAMP_LOWER, sub: SUBF_CORRECTION, payload });
-      const reply = await this.sdk.sendCustomProtocol(request, undefined, 1000);
-      const bytes = parseLowerLampReply(reply, request, payload.length);
-      return { ok: true, correction: decodeCorrection(bytes.slice(0, 3)), raw: bytes };
-    } catch (err) {
-      if (err instanceof Nexus61xLightingError) throw err;
-      throw new Nexus61xLightingError(`NEXUS61X 下灯 correction 写入失败: ${err?.message || err}`, {
-        code: 'TRANSPORT', step: 'setLowerLightingCorrection', cause: err,
-      });
-    }
+  async setLowerLightingCorrection(color) {
+    const raw = await this._lowerBlock(LAMP_RW_WRITE, SUBF_CORRECTION, 'setLowerLightingCorrection', 0, encodeCorrection(color));
+    return { ok: true, correction: decodeCorrection(raw.slice(0, 3)), raw };
   }
 
-  // 写入下灯逐灯自定义包（`Qr t=2 n=3`，packet 0..5，payload = encodeCustomPacket）。成功返回 { ok: true, packet, colors }。
   async setLowerLightingCustomPacket(packet, colors14) {
-    if (!this.sdk || !this.connected) {
-      throw new Nexus61xLightingError('NEXUS61X 下灯逐灯自定义写入需要已连接的设备', { code: 'NO_DEVICE', step: 'setLowerLightingCustomPacket' });
+    const raw = await this._lowerBlock(LAMP_RW_WRITE, SUBF_SAVED, 'setLowerLightingCustomPacket', packet, encodeCustomPacket(colors14));
+    return { ok: true, packet, colors: decodeCustomPacket(raw), raw };
+  }
+
+  async _aura(rw, id, methodName, payload = []) {
+    const current = lightingSession(this);
+    current();
+    const frame = buildAuraCommand({ rw, id, payload });
+    const reply = await this._sendNexus61xPrivate(frame, { methodName, timeout: 1000 });
+    current();
+    return parseAuraReply(reply, { rw, id });
+  }
+
+  async getNexus61xDualColorState() {
+    return decodeDualColorState(await this._aura(LAMP_RW_READ, 5, 'getNexus61xDualColorState'));
+  }
+
+  async setNexus61xDualColorEnabled(enabled) {
+    const current = lightingSession(this);
+    await this._aura(LAMP_RW_WRITE, 5, 'setNexus61xDualColorEnabled', [+!!enabled]);
+    current();
+    const state = await this.getNexus61xDualColorState();
+    if (state.enabled !== !!enabled) {
+      throw new Nexus61xLightingError('设备未确认双灯异色设置，请刷新后重试', { code: 'REPLY_MISMATCH' });
     }
-    try {
-      const payload = encodeCustomPacket(colors14);
-      const request = buildLowerLampQuery({ lamp: LAMP_LOWER, sub: SUBF_SAVED, packet, payload });
-      const reply = await this.sdk.sendCustomProtocol(request, undefined, 1000);
-      const bytes = parseLowerLampReply(reply, request, payload.length);
-      return { ok: true, packet: request[6], colors: decodeCustomPacket(bytes), raw: bytes };
-    } catch (err) {
-      if (err instanceof Nexus61xLightingError) throw err;
-      throw new Nexus61xLightingError(`NEXUS61X 下灯逐灯自定义写入失败: ${err?.message || err}`, {
-        code: 'TRANSPORT', step: 'setLowerLightingCustomPacket', cause: err,
-      });
+    return state;
+  }
+
+  async getNexus61xBottomSync() {
+    return { enabled: (await this._aura(LAMP_RW_READ, 3, 'getNexus61xBottomSync'))[4] === 1 };
+  }
+
+  async getNexus61xFnHint() {
+    return { enabled: (await this._aura(LAMP_RW_READ, 4, 'getNexus61xFnHint'))[4] === 1 };
+  }
+
+  async _setAuraFlag(id, enabled, methodName) {
+    const reply = await this._aura(LAMP_RW_WRITE, id, methodName, [+!!enabled]);
+    if ((reply[4] === 1) !== !!enabled) throw new Nexus61xLightingError('设备未确认灯光设置', { code: 'REPLY_MISMATCH', step: methodName });
+    return { enabled: !!enabled };
+  }
+
+  async setNexus61xBottomSyncEnabled(enabled) {
+    return this._setAuraFlag(3, enabled, 'setNexus61xBottomSyncEnabled');
+  }
+
+  async setNexus61xFnHintEnabled(enabled) {
+    return this._setAuraFlag(4, enabled, 'setNexus61xFnHintEnabled');
+  }
+
+  async _paintLowerRows(slot, methodName) {
+    const current = lightingSession(this);
+    const { packets } = NEXUS61X_LOWER_GRID;
+    for (let row = 0; row < packets; row++) {
+      current();
+      const saved = decodeCustomPacket(await this._lowerBlock(LAMP_RW_READ, SUBF_SAVED, methodName, row));
+      const bytes = encodeCustomPacket(saved.fill(slot)); // 全局单色覆盖本行全部 14 个灯位
+      current();
+      await this._lowerBlock(LAMP_RW_WRITE, SUBF_SAVED, methodName, row, bytes);
+      current();
+      const back = await this._lowerBlock(LAMP_RW_READ, SUBF_SAVED, methodName, row);
+      if (bytes.some((v, i) => v !== back[i])) {
+        throw new Nexus61xLightingError('下灯逐灯配色回读不一致，请刷新灯光', { code: 'REPLY_MISMATCH', step: methodName, details: { row } });
+      }
     }
+    return { lowerPackets: packets };
+  }
+
+  async applyNexus61xLowerSolidColor(color) {
+    return this._paintLowerRows(solidSlot(color), 'applyNexus61xLowerSolidColor');
+  }
+
+  async clearNexus61xLowerSolidColor() {
+    return this._paintLowerRows({ R: 0, G: 0, B: 0, isCustom: false }, 'clearNexus61xLowerSolidColor');
+  }
+
+  async applyNexus61xDualColorSolid({ upperColor, lowerColor, enableDualColor = true } = {}) {
+    this.assertWritable('applyNexus61xDualColorSolid');
+    const current = lightingSession(this);
+    const upperSlot = solidSlot(upperColor), lowerSlot = solidSlot(lowerColor);
+    const caps = await this.getNexus61xLightingCapabilities();
+    current();
+    if (caps?.version !== 2 || (!caps.dualColorEnabled && enableDualColor !== true)) {
+      throw new Nexus61xLightingError('下灯能力未确认或双灯异色未开启', { code: 'FIRMWARE_V12_UNSUPPORTED' });
+    }
+    if (!caps.dualColorEnabled) {
+      if (await this.setNexus61xDualColorEnabled(true) === false) return false;
+      current();
+    }
+    if (await this.applyNexus61xLowerSolidColor(lowerSlot) === false) return false;
+    current();
+    const matrix = Array.from({ length: caps.rows }, () => Array.from({ length: caps.cols }, () => ({ ...upperSlot })));
+    if (!await this.setNexus61xUpperCustomLighting(matrix)) return false;
+    current();
+    return { dualColorEnabled: true, lowerPackets: caps.packets, upper: true };
   }
 
   // 上灯每键自定义颜色（走公开 SDK setLightingCustom）薄封装；data 为 rows×cols 二维 {R,G,B,isCustom} 数组。
   // 真机验证项：setLightingCustom 返回 9 个分包 Promise 数组时需 await Promise.all（照抄现有 setCustomKeyLighting）。
   async setNexus61xUpperCustomLighting(data) {
-    if (!this.sdk || !this.connected) return false;
+    this.assertWritable('setNexus61xUpperCustomLighting');
+    if (!this.sdk || !this.connected || this._configReadsBlocked) return false;
     try {
       if (typeof this.sdk.setLightingCustom !== 'function') return false;
       const res = await this.sdk.setLightingCustom({ area: 'Keyboard', protocol: 'Custom', data });
-      if (Array.isArray(res)) await Promise.all(res);
-      return true;
+      return Array.isArray(res) ? !(await Promise.all(res)).includes(false) : res !== false;
     } catch (e) {
       console.error('[SparkLink HID] NEXUS61X 上灯每键自定义颜色写入失败:', e);
       return false;
@@ -2181,7 +2290,8 @@ class KeyboardService {
   // 下灯每键自定义颜色（走公开 SDK setLightingDirectDrive）薄封装；data 为 rows×cols 二维 {R,G,B,isCustom} 数组。
   // 真机验证项：setLightingDirectDrive(params, {rows, cols}) 的 data 是否必须与 rows×cols 严格一致；84 灯位 ↔ 61 键映射未做。
   async setNexus61xLowerCustomLightingDirectDrive(data, { rows, cols } = {}) {
-    if (!this.sdk || !this.connected) return false;
+    this.assertWritable('setNexus61xLowerCustomLightingDirectDrive');
+    if (!this.sdk || !this.connected || this._configReadsBlocked) return false;
     try {
       if (typeof this.sdk.setLightingDirectDrive !== 'function') return false;
       await this.sdk.setLightingDirectDrive(

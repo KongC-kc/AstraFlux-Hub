@@ -10,7 +10,19 @@ import {
   supportsNexus61XSocdV2,
 } from '../src/constants/nexus61x.mjs';
 
+import { NEXUS61X_FALLBACK_COLS } from '../src/constants/nexus61xLayout.mjs';
+
 const nexus61x = { vendorId: 0x1ca6, productId: 0x6a07 };
+
+test('61X fallback columns match every measured matrix slot on firmware 0.0.8.0', () => {
+  const fullRow = Array.from({ length: 14 }, (_, col) => col);
+  assert.deepEqual(NEXUS61X_FALLBACK_COLS, [
+    fullRow, fullRow,
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13],
+    [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13],
+    [0, 1, 2, 6, 10, 11, 12, 13],
+  ]);
+});
 const keys = [
   { id: 'KeyW', row: 1, col: 5, keycode: 0x1a },
   { id: 'KeyA', row: 3, col: 1, keycode: 0x04 },

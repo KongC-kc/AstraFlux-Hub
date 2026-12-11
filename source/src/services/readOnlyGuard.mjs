@@ -59,6 +59,12 @@ export const WRITE_METHOD_NAMES = Object.freeze([
   'setLowerLightingCustomPacket',
   'setNexus61xUpperCustomLighting',
   'setNexus61xLowerCustomLightingDirectDrive',
+  'setNexus61xDualColorEnabled',
+  'setNexus61xBottomSyncEnabled',
+  'setNexus61xFnHintEnabled',
+  'applyNexus61xLowerSolidColor',
+  'clearNexus61xLowerSolidColor',
+  'applyNexus61xDualColorSolid',
 
   // 校准与复位：进入/退出校准锁定、恢复出厂
   'startCalibration', // sdk.calibrationStart：进入校准模式并锁定键盘输入
@@ -137,6 +143,11 @@ export const NON_WRITE_METHOD_NAMES = Object.freeze([
   'getLowerLightingPalette',
   'getLowerLightingCorrection',
   'getLowerLightingSaved',
+  'getLowerLightingDisplay',
+  'getLowerLightingState',
+  'getNexus61xDualColorState',
+  'getNexus61xBottomSync',
+  'getNexus61xFnHint',
   'loadAllHigherKeys',
   'readAllPerformance',
 

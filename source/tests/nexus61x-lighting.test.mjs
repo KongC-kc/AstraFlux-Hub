@@ -10,6 +10,12 @@ import {
   DIRECTION_INDEX,
   LAMP_LOWER,
   LAMP_UPPER,
+  LAMP_RW_READ,
+  LAMP_RW_WRITE,
+  buildAuraCommand,
+  parseAuraReply,
+  decodeDisplayPacket,
+  decodeDualColorState,
   NEXUS61X_LIGHTING_ERROR_CODES,
   NEXUS61X_LIGHTING_FRAME_LENGTH,
   NEXUS61X_LIGHTING_HEADER_LENGTH,
@@ -72,8 +78,10 @@ const sampleColors14 = Array.from({ length: 14 }, (_, i) => ({ R: i, G: i + 1, B
 
 test('lighting constants match the documented protocol', () => {
   assert.equal(NEXUS61X_LOWER_LAMP_CMD, 0x0a);
-  assert.equal(LAMP_UPPER, 1);
-  assert.equal(LAMP_LOWER, 2);
+  assert.equal(LAMP_RW_READ, 1);
+  assert.equal(LAMP_RW_WRITE, 2);
+  assert.equal(LAMP_UPPER, LAMP_RW_READ);
+  assert.equal(LAMP_LOWER, LAMP_RW_WRITE);
   assert.equal(SUBF_BASE, 0);
   assert.equal(SUBF_PALETTE, 1);
   assert.equal(SUBF_CORRECTION, 2);
@@ -87,17 +95,17 @@ test('lighting constants match the documented protocol', () => {
 });
 
 test('buildLowerLampQuery encodes the 7-byte header and payload byte-for-byte', () => {
-  const base = buildLowerLampQuery({ lamp: LAMP_LOWER, sub: SUBF_BASE, payload: [1, 2, 3, 4, 5, 6] });
+  const base = buildLowerLampQuery({ rw: LAMP_RW_WRITE, sub: SUBF_BASE, payload: [1, 2, 3, 4, 5, 6] });
   assert.ok(base instanceof Uint8Array && base.byteLength === NEXUS61X_LIGHTING_FRAME_LENGTH);
   assert.deepEqual([...base.slice(0, 7)], [0x0a, 0x01, 2, 0x06, 0x01, 0, 0]);
   assert.deepEqual([...base.slice(7, 13)], [1, 2, 3, 4, 5, 6]);
   assert.ok([...base.slice(13)].every((b) => b === 0));
 
-  const caps = buildLowerLampQuery({ lamp: LAMP_UPPER, sub: SUBF_CAPABILITIES });
+  const caps = buildLowerLampQuery({ rw: LAMP_RW_READ, sub: SUBF_CAPABILITIES });
   assert.deepEqual([...caps.slice(0, 7)], [0x0a, 0x01, 1, 0x06, 0x01, 5, 0]);
   assert.ok([...caps.slice(7)].every((b) => b === 0));
 
-  const packet = buildLowerLampQuery({ lamp: LAMP_LOWER, sub: SUBF_SAVED, packet: 4, payload: encodeCustomPacket(sampleColors14) });
+  const packet = buildLowerLampQuery({ rw: LAMP_RW_WRITE, sub: SUBF_SAVED, packet: 4, payload: encodeCustomPacket(sampleColors14) });
   assert.deepEqual([...packet.slice(0, 7)], [0x0a, 0x01, 2, 0x06, 0x01, 3, 4]);
   assert.equal(packet[7 + 0], sampleColors14[0].B);
   assert.equal(packet[7 + 1], sampleColors14[0].G);
@@ -105,20 +113,23 @@ test('buildLowerLampQuery encodes the 7-byte header and payload byte-for-byte', 
   assert.equal(packet[7 + 3], 255);
 });
 
-test('buildLowerLampQuery rejects invalid lamp/sub/packet/payload and unsupported lower subs', () => {
+test('buildLowerLampQuery validates rw/sub/packet/payload and forbids writes to read-only subs', () => {
   const cases = [
-    [{ lamp: 0, sub: SUBF_BASE }, CODES.INVALID_LAMP],
-    [{ lamp: 3, sub: SUBF_BASE }, CODES.INVALID_LAMP],
-    [{ lamp: LAMP_LOWER, sub: -1 }, CODES.INVALID_SUB],
-    [{ lamp: LAMP_LOWER, sub: 6 }, CODES.INVALID_SUB],
-    [{ lamp: LAMP_LOWER, sub: SUBF_DISPLAY }, CODES.UNSUPPORTED_SUB],
-    [{ lamp: LAMP_LOWER, sub: SUBF_CAPABILITIES }, CODES.UNSUPPORTED_SUB],
-    [{ lamp: LAMP_LOWER, sub: SUBF_SAVED, packet: 6 }, CODES.INVALID_PACKET],
-    [{ lamp: LAMP_LOWER, sub: SUBF_SAVED, packet: -1 }, CODES.INVALID_PACKET],
-    [{ lamp: LAMP_LOWER, sub: SUBF_BASE, packet: 1 }, CODES.INVALID_PACKET],
-    [{ lamp: LAMP_LOWER, sub: SUBF_BASE, payload: new Array(57).fill(0) }, CODES.INVALID_PAYLOAD],
-    [{ lamp: LAMP_LOWER, sub: SUBF_BASE, payload: [256] }, CODES.INVALID_PAYLOAD],
-    [{ lamp: LAMP_LOWER, sub: SUBF_BASE, payload: [1.5] }, CODES.INVALID_PAYLOAD],
+    [{ lamp: 2, sub: SUBF_BASE }, CODES.INVALID_RW], // never infer write direction from the old lamp argument
+    [{ rw: 0, sub: SUBF_BASE }, CODES.INVALID_RW],
+    [{ rw: 3, sub: SUBF_BASE }, CODES.INVALID_RW],
+    [{ rw: '2', sub: SUBF_BASE }, CODES.INVALID_RW],
+    [{ rw: LAMP_RW_READ, sub: SUBF_DISPLAY, packet: '1' }, CODES.INVALID_PACKET],
+    [{ rw: LAMP_RW_WRITE, sub: -1 }, CODES.INVALID_SUB],
+    [{ rw: LAMP_RW_WRITE, sub: 6 }, CODES.INVALID_SUB],
+    [{ rw: LAMP_RW_WRITE, sub: SUBF_DISPLAY }, CODES.UNSUPPORTED_SUB],
+    [{ rw: LAMP_RW_WRITE, sub: SUBF_CAPABILITIES }, CODES.UNSUPPORTED_SUB],
+    [{ rw: LAMP_RW_WRITE, sub: SUBF_SAVED, packet: 6 }, CODES.INVALID_PACKET],
+    [{ rw: LAMP_RW_WRITE, sub: SUBF_SAVED, packet: -1 }, CODES.INVALID_PACKET],
+    [{ rw: LAMP_RW_WRITE, sub: SUBF_BASE, packet: 1 }, CODES.INVALID_PACKET],
+    [{ rw: LAMP_RW_WRITE, sub: SUBF_BASE, payload: new Array(57).fill(0) }, CODES.INVALID_PAYLOAD],
+    [{ rw: LAMP_RW_WRITE, sub: SUBF_BASE, payload: [256] }, CODES.INVALID_PAYLOAD],
+    [{ rw: LAMP_RW_WRITE, sub: SUBF_BASE, payload: [1.5] }, CODES.INVALID_PAYLOAD],
   ];
   for (const [options, code] of cases) {
     assert.throws(() => buildLowerLampQuery(options), (err) => {
@@ -129,12 +140,75 @@ test('buildLowerLampQuery rejects invalid lamp/sub/packet/payload and unsupporte
   }
 });
 
+test('lower-lamp reads use rw=1 for every sub, including the last display packet', () => {
+  for (let sub = 0; sub <= 5; sub += 1) {
+    const packet = sub === SUBF_SAVED || sub === SUBF_DISPLAY ? 5 : 0;
+    const request = buildLowerLampQuery({ rw: LAMP_RW_READ, sub, packet });
+    assert.deepEqual([...request.slice(0, 7)], [10, 1, 1, 6, 1, sub, packet]);
+    assert.ok(request.slice(7).every(byte => byte === 0));
+  }
+});
+
+test('Aura commands use a four-byte header and zero-pad or fill the 64-byte frame', () => {
+  for (const [rw, id, payload] of [[1, 5, []], [2, 5, [1]], [2, 0, [0]], [1, 6, []]]) {
+    const expected = new Uint8Array(64);
+    expected.set([10, 1, rw, id, ...payload]);
+    assert.deepEqual(buildAuraCommand({ rw, id, payload }), expected);
+  }
+  assert.deepEqual(buildAuraCommand({ rw: 2, id: 5, payload: Array(60).fill(255) }).slice(4), new Uint8Array(60).fill(255));
+  for (const rw of [0, 3, '1', undefined]) {
+    assert.throws(() => buildAuraCommand({ rw, id: 5 }), { code: CODES.INVALID_RW });
+  }
+  for (const id of [-1, 7, 1.5, '5', undefined]) {
+    assert.throws(() => buildAuraCommand({ rw: 1, id }), { code: CODES.INVALID_AURA_ID });
+  }
+  assert.throws(() => buildAuraCommand({ rw: 2, id: 5, payload: new Uint8Array(61) }), { code: CODES.INVALID_PAYLOAD });
+});
+
+test('both encoders reject payloads that would be silently coerced to bytes', () => {
+  for (const payload of [[null], ['3'], [-1], [256], [1.5], new Uint16Array([256]), Array(1), '1']) {
+    assert.throws(() => buildAuraCommand({ rw: 2, id: 5, payload }), { code: CODES.INVALID_PAYLOAD });
+    assert.throws(() => buildLowerLampQuery({ rw: 2, sub: 0, payload }), { code: CODES.INVALID_PAYLOAD });
+  }
+});
+
+test('Aura replies validate echoed header and accept variable lengths without a trailing status', () => {
+  const params = { rw: 2, id: 5 };
+  const shortAck = Uint8Array.of(10, 1, 2, 5, 1);
+  assert.deepEqual(parseAuraReply(shortAck, params), shortAck);
+  const full = buildAuraCommand(params);
+  full[63] = 0xff;
+  assert.deepEqual(parseAuraReply(full, params), full);
+  assert.throws(() => parseAuraReply(null, params), { code: CODES.NO_REPLY });
+  assert.throws(() => parseAuraReply(shortAck.slice(0, 4), params), { code: CODES.INVALID_REPLY_LENGTH });
+  for (let index = 0; index < 4; index += 1) {
+    const bad = shortAck.slice();
+    bad[index] ^= 1;
+    assert.throws(() => parseAuraReply(bad, params), err => err.code === CODES.REPLY_MISMATCH && err.details.index === index);
+  }
+});
+
+test('dual-color switch uses byte 4 of the 13-byte id=5 read reply', () => {
+  const reply = new Uint8Array(13);
+  reply.set([10, 1, 1, 5]);
+  for (const value of [0, 1, 2]) {
+    reply[4] = value;
+    assert.deepEqual(decodeDualColorState(reply), { enabled: value === 1 });
+  }
+  assert.throws(() => decodeDualColorState(reply.slice(0, 12)), { code: CODES.INVALID_REPLY_LENGTH });
+  reply[2] = 2;
+  assert.throws(() => decodeDualColorState(reply), { code: CODES.REPLY_MISMATCH });
+  reply[2] = 1;
+  reply[3] = 4;
+  assert.throws(() => decodeDualColorState(reply), { code: CODES.REPLY_MISMATCH });
+});
+
 // ─────────────────────────────────────────────────────────────────────────────
 // ② 应答解析
 // ─────────────────────────────────────────────────────────────────────────────
 
 test('parseLowerLampReply accepts an echoed reply and returns the 56-byte slice', () => {
-  const request = buildLowerLampQuery({ lamp: LAMP_LOWER, sub: SUBF_BASE, payload: encodeLowerBase({ open: 3, mode: 2, luminance: 80, speed: 50, direction: 1, selectStaticColor: 7 }) });
+  const request = buildLowerLampQuery({ rw: LAMP_RW_WRITE, sub: SUBF_BASE, payload: encodeLowerBase({ open: 3, mode: 2, luminance: 80, speed: 50, direction: 1, selectStaticColor: 7 }) });
   const reply = echoReply(request);
   const bytes = parseLowerLampReply(reply, request, 6);
   assert.ok(bytes instanceof Uint8Array && bytes.byteLength === NEXUS61X_LIGHTING_PAYLOAD_LENGTH);
@@ -142,7 +216,7 @@ test('parseLowerLampReply accepts an echoed reply and returns the 56-byte slice'
 });
 
 test('parseLowerLampReply rejects wrong length, header mismatch, status code and lower payload echo mismatch', () => {
-  const request = buildLowerLampQuery({ lamp: LAMP_LOWER, sub: SUBF_BASE, payload: [1, 2, 3, 4, 5, 6] });
+  const request = buildLowerLampQuery({ rw: LAMP_RW_WRITE, sub: SUBF_BASE, payload: [1, 2, 3, 4, 5, 6] });
 
   assert.throws(() => parseLowerLampReply(new Uint8Array(63), request), (err) => err.code === CODES.INVALID_REPLY_LENGTH);
   assert.throws(() => parseLowerLampReply(new Uint8Array(65), request), (err) => err.code === CODES.INVALID_REPLY_LENGTH);
@@ -165,11 +239,14 @@ test('parseLowerLampReply rejects wrong length, header mismatch, status code and
   badEcho[9] = 0xff;
   assert.throws(() => parseLowerLampReply(badEcho, request, 6), (err) => err.code === CODES.REPLY_MISMATCH && err.details.payloadIndex === 2);
 
-  // 上灯（lamp=1）不做 payload 回显校验，即使载荷区被改动也照常通过
-  const upper = buildLowerLampQuery({ lamp: LAMP_UPPER, sub: SUBF_CAPABILITIES });
-  const upperReply = echoReply(upper);
-  upperReply[10] = 0xee;
-  assert.equal(parseLowerLampReply(upperReply, upper).byteLength, NEXUS61X_LIGHTING_PAYLOAD_LENGTH);
+  // 读取时即使设备载荷与请求不同，也不得将其当写入回显。
+  const read = buildLowerLampQuery({ rw: LAMP_RW_READ, sub: SUBF_CAPABILITIES });
+  const readReply = echoReply(read);
+  readReply[10] = 0xee;
+  assert.equal(parseLowerLampReply(readReply, read, 6)[3], 0xee);
+  for (const invalid of [-1, 1.5, '6', 57]) {
+    assert.throws(() => parseLowerLampReply(echoReply(request), request, invalid), { code: CODES.INVALID_PAYLOAD });
+  }
 });
 
 test('normalizeNexus61xLightingReply accepts typed arrays and rejects empty replies', () => {
@@ -204,6 +281,17 @@ test('parseCapabilities returns the structured dual-color capability object', ()
   const effects21 = capabilitiesBytes();
   effects21[12] = 21;
   assert.equal(parseCapabilities(effects21).effects, 21);
+});
+
+test('recorded capability payload reports 21 effects with dual-color currently off', () => {
+  const payload = new Uint8Array(56);
+  payload.set([2, 0, 1, 0, 0, 1, 14, 6, 84, 0, 14, 6, 21, 1]);
+  const request = buildLowerLampQuery({ rw: LAMP_RW_READ, sub: SUBF_CAPABILITIES });
+  assert.deepEqual(parseCapabilities(parseLowerLampReply(echoReply(request, { payload }), request)), {
+    version: 2, dualColorEnabled: false, decorateSynced: true, musicActive: false,
+    initialized: false, followingUpper: true, rows: 6, cols: 14, slots: 84,
+    colorsPerPacket: 14, packets: 6, effects: 21,
+  });
 });
 
 test('parseCapabilities rejects every mismatched field with FIRMWARE_V12_UNSUPPORTED', () => {
@@ -245,9 +333,10 @@ test('encodeLowerBase / decodeLowerBase round-trip and validate ranges', () => {
     [...encodeLowerBase({ open: 0, mode: 19, luminance: 100, speed: 0, direction: 0, selectStaticColor: 0 })],
     [0, 19, 100, 0, 0, 0],
   );
-  // mode 上限由 maxEffects 决定：默认 20（mode 0..19），21 允许 mode=20
-  assert.throws(() => encodeLowerBase({ mode: 20 }), (err) => err.code === CODES.INVALID_BASE);
-  assert.deepEqual([...encodeLowerBase({ mode: 20 }, 21)], [0, 20, 0, 0, 0, 0]);
+  // mode=20 是第 21 个灯效，明确指定 20 效固件时上限仍为 19。
+  assert.deepEqual([...encodeLowerBase({ mode: 20 })], [0, 20, 0, 0, 0, 0]);
+  assert.throws(() => encodeLowerBase({ mode: 20 }, 20), (err) => err.code === CODES.INVALID_BASE);
+  assert.throws(() => encodeLowerBase({ mode: 21 }), (err) => err.code === CODES.INVALID_BASE);
 
   const decoded = decodeLowerBase(encodeLowerBase({ open: 2, mode: 5, luminance: 66, speed: 33, direction: 1, selectStaticColor: 4 }));
   assert.deepEqual(decoded, { open: 2, mode: 5, luminance: 66, speed: 33, direction: 1, selectStaticColor: 4 });
@@ -297,6 +386,13 @@ test('encodeCustomPacket / decodeCustomPacket map isCustom to 255/0 and validate
   assert.throws(() => decodeCustomPacket(new Uint8Array(55)), (err) => err.code === CODES.INVALID_CUSTOM_PACKET);
 });
 
+test('display packet decodes BGR in slot order and preserves each raw flag', () => {
+  const bytes = Uint8Array.from({ length: 56 }, (_, i) => i);
+  const colors = decodeDisplayPacket(bytes);
+  assert.deepEqual(colors, Array.from({ length: 14 }, (_, i) => ({ R: 4*i+2, G: 4*i+1, B: 4*i, flag: 4*i+3 })));
+  assert.throws(() => decodeDisplayPacket(bytes.slice(1)), { code: CODES.INVALID_DISPLAY_PACKET });
+});
+
 test('Nexus61xLightingError carries code / step / details', () => {
   const err = new Nexus61xLightingError('boom', { code: CODES.INVALID_BASE, step: 'encode', details: { field: 'mode' } });
   assert.ok(err instanceof Error);
@@ -330,7 +426,7 @@ function createFakeSend() {
 test('closed loop: a lower-lamp write round-trips through the fake echo transport', async () => {
   const fw = createFakeSend();
   const payload = encodeLowerBase({ open: 3, mode: 2, luminance: 80, speed: 50, direction: 1, selectStaticColor: 7 });
-  const request = buildLowerLampQuery({ lamp: LAMP_LOWER, sub: SUBF_BASE, payload });
+  const request = buildLowerLampQuery({ rw: LAMP_RW_WRITE, sub: SUBF_BASE, payload });
 
   const reply = await fw.send(request);
   const bytes = parseLowerLampReply(reply, request, payload.length);
@@ -342,7 +438,7 @@ test('closed loop: a status-code injection surfaces as STATUS_ERROR through the 
   const fw = createFakeSend();
   fw.hooks.status = 5;
   const payload = encodeCorrection({ R: 1, G: 2, B: 3 });
-  const request = buildLowerLampQuery({ lamp: LAMP_LOWER, sub: SUBF_CORRECTION, payload });
+  const request = buildLowerLampQuery({ rw: LAMP_RW_WRITE, sub: SUBF_CORRECTION, payload });
   const reply = await fw.send(request);
   assert.throws(() => parseLowerLampReply(reply, request, payload.length), (err) => {
     assert.equal(err.code, CODES.STATUS_ERROR);
@@ -357,17 +453,19 @@ test('closed loop: a status-code injection surfaces as STATUS_ERROR through the 
 // ─────────────────────────────────────────────────────────────────────────────
 
 const SOURCE_ROOT = fileURLToPath(new URL('..', import.meta.url));
-const SDK_STUB_SOURCE = `export default class KeyboardSDK { constructor(config) {} on() {} async getDevices() { return []; } async closeDevice() {} }`;
-const BARE_STUBS = ['@sparklinkplayjoy/sdk-keyboard-v2'];
+const STUB_SOURCES = {
+  '@sparklinkplayjoy/sdk-keyboard-v2': 'export default class KeyboardSDK { on() {} async getDevices() { return []; } async closeDevice() {} }',
+  jszip: 'export default class JSZip {}',
+};
 const stubPlugin = {
   name: 'nexus61x-lighting-test-stubs',
   enforce: 'pre',
   resolveId(source) {
-    if (source in { '@sparklinkplayjoy/sdk-keyboard-v2': SDK_STUB_SOURCE }) return `\0stub:${source}`;
+    if (Object.hasOwn(STUB_SOURCES, source)) return `\0stub:${source}`;
     return null;
   },
   load(id) {
-    if (id.startsWith('\0stub:')) return { '@sparklinkplayjoy/sdk-keyboard-v2': SDK_STUB_SOURCE }[id.slice('\0stub:'.length)];
+    if (id.startsWith('\0stub:')) return STUB_SOURCES[id.slice('\0stub:'.length)];
     return null;
   },
 };
@@ -385,7 +483,7 @@ async function getViteServer(t) {
         appType: 'custom',
         optimizeDeps: { noDiscovery: true },
         css: { postcss: { plugins: [] } },
-        resolve: { noExternal: BARE_STUBS },
+        ssr: { noExternal: Object.keys(STUB_SOURCES) },
         plugins: [stubPlugin],
       });
     })().catch((err) => {

@@ -275,9 +275,9 @@ export const DEVICE_PROFILES = {
     connectionLabel: 'WebHID · NEXUS61X',
     maxPollingRate: 8000,
     hardRateCeiling: 8000,
-    // Conservative until the physical device returns its supported-rate list.
-    supportedPollingRates: [1000],
-    defaultPollingRate: 1000,
+    // 0.0.8.0 固件实测的六档回报率；连接后仍优先使用 SDK 回读。
+    supportedPollingRates: [8000, 4000, 2000, 1000, 500, 250],
+    defaultPollingRate: 8000,
     minActuationPoint: 0.01,
     features: {
       magneticAxis: true,
