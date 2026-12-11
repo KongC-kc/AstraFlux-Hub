@@ -47,6 +47,8 @@ import {
 // id 'nexus_61x' / model 'Nexus61X' 都算），供下方矩阵自愈与 findHwCoords 的 61X 专属分支复用。
 import { isNexus61XProfile } from './constants/nexus61xLayout.mjs';
 import { keyboardService } from './services/keyboardService';
+import { isFirmwareConfigReady } from './constants/firmwareRecovery.mjs';
+import FirmwareStateBanner from './components/FirmwareStateBanner';
 // 只读守卫在拦截写入时派发的浏览器事件名（detail.method）：顶栏据此弹「只读模式：已阻止写入」提示
 import { READ_ONLY_BLOCKED_EVENT } from './services/readOnlyGuard.mjs';
 import { axisService, PRIMARY_AXES, getDefaultAxisForProfile } from './services/axisService';
@@ -196,6 +198,8 @@ export default function App() {
   const [activeTab, setActiveTab] = useState(qs.get('tab') || 'trigger'); // 'lighting' | 'trigger' | 'keybinds' | 'advanced' | 'performance'
   const [triggerSubTab, setTriggerSubTab] = useState(qs.get('subtab') || 'trigger'); // 'trigger' | 'deadzone' | 'switch'
   const [isConnected, setIsConnected] = useState(false);
+  const [firmwareState, setFirmwareState] = useState(() => keyboardService.getFirmwareState());
+  const configReady = isConnected && isFirmwareConfigReady(firmwareState);
   // 只读模式（NEXUS61X 测试版默认开启）：顶栏徽标据此显示；随 keyboardService.subscribe 的 state.readOnly 更新
   const [readOnly, setReadOnly] = useState(() => keyboardService.readOnly === true);
   const [device, setDevice] = useState(null);
@@ -1075,7 +1079,7 @@ export default function App() {
 
   // 物理灯光高频轮询监听 (仅在处于灯光 Tab 且设备已连接时进行通讯；离开灯光 Tab 时立即挂起轮询，留存键盘板载预设)
   useEffect(() => {
-    if (!isLiveHwLightingSync || !isConnected || activeTab !== 'lighting') {
+    if (!isLiveHwLightingSync || !configReady || activeTab !== 'lighting') {
       setLiveHardwareMatrix(null);
       setLiveDecorateMatrix(null);
       return;
@@ -1090,7 +1094,7 @@ export default function App() {
     const pollInterval = Math.max(50, Math.min(120, 110 - Math.floor(activeSpeed / 10) * 10));
 
     const fetchLiveLighting = async () => {
-      if (!isMounted || isFetching) return;
+      if (!isMounted || isFetching || !isFirmwareConfigReady(keyboardService.getFirmwareState())) return;
       isFetching = true;
       try {
         if (activeLightingArea === 'keyboard') {
@@ -1125,7 +1129,7 @@ export default function App() {
       setLiveHardwareMatrix(null);
       setLiveDecorateMatrix(null);
     };
-  }, [isLiveHwLightingSync, isConnected, activeTab, lightingSpeed, stripSpeed, activeLightingArea, decorateConfig]);
+  }, [isLiveHwLightingSync, configReady, device, activeTab, lightingSpeed, stripSpeed, activeLightingArea, decorateConfig]);
 
   const handleToggleLiveHwLightingSync = useCallback(() => {
     setIsLiveHwLightingSync((prev) => {
@@ -1167,7 +1171,7 @@ export default function App() {
 
   // 当用户在主键盘与底灯之间切换时，若设备在线，立即同步读取当前区域的板载硬件配置
   useEffect(() => {
-    if (!isConnected || activeTab !== 'lighting') return;
+    if (!configReady || activeTab !== 'lighting') return;
     if (activeLightingArea !== 'keyboard') {
       const areaName = activeLightingArea === 'decorate2' ? 'Decorate2' : 'Decorate1';
       keyboardService.getLightingBase(areaName, 'Base', 'SingleLighting').then((hwDecorate) => {
@@ -1187,7 +1191,7 @@ export default function App() {
         }
       }).catch(() => {});
     }
-  }, [activeLightingArea, isConnected, activeTab]);
+  }, [activeLightingArea, configReady, device, activeTab]);
 
   // 改键映射状态 (按设备独立隔离，按层级 win_default, win_fn, mac_default, mac_fn)
   const [activeKeybindLayer, setActiveKeybindLayer] = useState('win_default');
@@ -1353,16 +1357,19 @@ export default function App() {
     }, 220);
   };
 
-  const refreshBoardConfigs = async () => {
+  const refreshBoardConfigs = async (current) => {
     const list = await keyboardService.getBoardConfigList();
+    if (!current()) return;
     if (list && Array.isArray(list.list)) {
       setBoardSlots(list.list);
     }
     const cur = await keyboardService.getCurrentBoardConfig();
+    if (!current()) return;
     if (cur) setActiveBoardSlot(cur?.config || cur?.key || String(cur));
 
     // 从键盘硬件回读官网驱动写入的名称 (如 123、配置二等)
     const hwNames = await keyboardService.getBoardConfigNames();
+    if (!current()) return;
     if (hwNames && Object.keys(hwNames).length > 0) {
       setBoardSlotAliases((prev) => {
         const merged = { ...prev, ...hwNames };
@@ -1371,6 +1378,22 @@ export default function App() {
       });
     }
   };
+
+  // 等固件分类完成再探测；这里使用当前设备的配置作用域，而非首次挂载时的默认档案。
+  useEffect(() => {
+    if (!configReady) return;
+    let active = true;
+    const current = () => active && keyboardService.device === device && isFirmwareConfigReady(keyboardService.getFirmwareState());
+    if (!current()) return;
+    keyboardService.getLightingAreas().then((areas) => {
+      if (current() && Array.isArray(areas)) setLightingAreas(areas);
+    });
+    keyboardService.isDoubleLighting().then((v) => {
+      if (current() && (v === 0 || v === 1)) setHardwareIsDoubleLight(v === 1);
+    });
+    refreshBoardConfigs(current);
+    return () => { active = false; };
+  }, [configReady, device, currentDeviceScopeKey]);
 
   // 核心切换逻辑：切换配置文件槽位 (全量绑定 AP / RT / 死区 / 回报率 / 灯效 / 高级键 / 改键)
   const handleSwitchBoardSlot = async (slotKey) => {
@@ -1558,7 +1581,193 @@ export default function App() {
   };
 
 
-  const syncedDeviceIdRef = useRef(null);
+  // 就绪后同步一次；后续只读开关等状态广播不重复读取，旧连接也不能继续向新设备发查询。
+  useEffect(() => {
+    if (!configReady || !device) return;
+    let active = true;
+    const current = () => active && keyboardService.device === device && isFirmwareConfigReady(keyboardService.getFirmwareState());
+    const read = async (query) => {
+      if (!current()) return null;
+      const result = await query();
+      return current() ? result : null;
+    };
+    async function syncDevice() {
+      if (!current()) return;
+      // 自动读取星闪键盘出厂硬件参数与 SN 码
+      keyboardService.getHardwareInfo().then((info) => {
+        if (current() && info) setHardwareInfo(info);
+      });
+
+      try {
+        const hwRate = await read(() => keyboardService.getRateOfReturn());
+        if (hwRate) {
+          setPollingRate(hwRate);
+        }
+      } catch (e) {
+        console.log('读取键盘回报率跳过', e);
+      }
+
+      // 读取硬件防自显开关状态 (掉电或默认重置为开启状态)
+      try {
+        const hwShake = await read(() => keyboardService.getShakeOptimization());
+        if (typeof hwShake === 'boolean') {
+          setAntiGhosting(hwShake);
+        }
+      } catch (e) {
+        console.log('读取防自显状态跳过', e);
+      }
+
+      // 初始硬件参数检测 (回报率与出厂轴体)
+
+      try {
+        // 先尝试从 Esc 键电气配置获取真实板载 axisV2Id 和 axisRangeMax (AE64-MAX 硬件上报 axisV2Id: 12608 -> 天际线轴)
+        const escPerf = await read(() => keyboardService.getPerformance(1, 0));
+        if (escPerf && (escPerf.axisV2Id || escPerf.axisRangeMax)) {
+          const detectedAxis = axisService.resolveAxisByHardwarePerf(escPerf, deviceProfile);
+          if (detectedAxis) {
+            console.log('[App] 从硬件 Esc 键检测到当前真实轴体:', detectedAxis.name, detectedAxis.maxTravel);
+            setCurrentAxis(detectedAxis);
+          }
+        } else {
+          const hwAxis = await read(() => keyboardService.getDefaultAxis());
+          if (hwAxis && hwAxis.id) {
+            const found = axisService.getAxisById(hwAxis.id);
+            if (found) setCurrentAxis(found);
+          }
+        }
+      } catch (e) {
+        console.log('读取键盘当前轴体略过', e);
+      }
+
+      // 连接后回读板载灯光基础参数 (模式、亮度、速度、开关、色彩)
+      try {
+        const hwLight = await read(() => keyboardService.getLightingBase('Keyboard', 'Base', isDoubleLight ? 'DoubleLighting' : 'SingleLighting'));
+        if (hwLight && typeof hwLight === 'object') {
+          if (typeof hwLight.mode === 'number') {
+            setLightingMode(hwLight.mode); // 直接使用真实硬件 mode (0~19)
+          }
+          if (typeof hwLight.selectStaticColor === 'number') {
+            setSelectStaticColor(hwLight.selectStaticColor);
+          }
+          if (typeof hwLight.luminance === 'number') {
+            setLightingBrightness(hwLight.luminance);
+          }
+          if (typeof hwLight.speed === 'number') {
+            setLightingSpeed(hwLight.speed);
+          }
+          if (hwLight.direction !== undefined) {
+            const dirNum = (hwLight.direction === 1 || hwLight.direction === 'Backward') ? 1 : 0;
+            setLightingDirection(dirNum);
+          }
+          if (hwLight.open !== undefined) {
+            const rawOpen = hwLight.open;
+            const isTop = rawOpen === 'Open' || rawOpen === 'OpenUp' || rawOpen === 3 || rawOpen === 2 || rawOpen === true;
+            const isBottom = rawOpen === 'Open' || rawOpen === 'OpenDown' || rawOpen === 3 || rawOpen === 1 || rawOpen === true;
+            const isOpen = isTop || isBottom;
+            setIsLightingOn(isOpen);
+            setTopLightEnabled(isTop);
+            setBottomLightEnabled(isBottom);
+          }
+          console.log('[SparkLink HID] 已从板载内存同步灯光参数:', hwLight);
+        }
+      } catch (e) {
+        console.log('读取板载灯光参数跳过', e);
+      }
+
+      // 连接后回读装饰灯/底灯板载参数 (模式、亮度、速度、开关、色彩)
+      try {
+        const hwDecorate = await read(() => keyboardService.getLightingBase('Decorate1', 'Base', 'SingleLighting'));
+        if (hwDecorate && typeof hwDecorate === 'object') {
+          if (typeof hwDecorate.mode === 'number') {
+            setStripMode(hwDecorate.mode);
+          }
+          if (typeof hwDecorate.selectStaticColor === 'number') {
+            setStripStaticColor(hwDecorate.selectStaticColor);
+          }
+          if (typeof hwDecorate.luminance === 'number') {
+            setStripBrightness(hwDecorate.luminance);
+          }
+          if (typeof hwDecorate.speed === 'number') {
+            setStripSpeed(hwDecorate.speed);
+          }
+          if (hwDecorate.direction !== undefined) {
+            const dirNum = (hwDecorate.direction === 1 || hwDecorate.direction === 'Backward') ? 1 : 0;
+            setStripDirection(dirNum);
+          }
+          if (hwDecorate.open !== undefined) {
+            const isOpen = hwDecorate.open === 'Open' || hwDecorate.open === 3 || hwDecorate.open === true;
+            setStripLightEnabled(isOpen);
+          }
+          console.log('[SparkLink HID] 已从板载内存同步底灯参数:', hwDecorate);
+        }
+      } catch (e) {
+        console.log('读取板载底灯参数跳过', e);
+      }
+
+      // 连接后回读真实硬件按键 (优先 KeyA / KeyW) 的板载触发性能参数，让界面与键盘同步
+      try {
+        const refKey = ACTIVE_LAYOUT.flat().find((k) => k.id === 'KeyA') || ACTIVE_LAYOUT.flat().find((k) => k.id === 'KeyW');
+        if (refKey) {
+          const perf = await read(() => keyboardService.getPerformance(refKey.row, refKey.col));
+          if (perf && typeof perf === 'object') {
+            const readAP = (perf.mode === 1 && typeof perf.rtFirstTouch === 'number' && perf.rtFirstTouch > 0)
+              ? perf.rtFirstTouch
+              : perf.normalPress;
+            if (typeof readAP === 'number' && readAP > 0) {
+              setActuationPoint(parseFloat(readAP.toFixed(3)));
+            }
+            if (typeof perf.rtPress === 'number' && perf.rtPress > 0) {
+              setRtPress(parseFloat(perf.rtPress.toFixed(3)));
+            }
+            if (typeof perf.rtRelease === 'number' && perf.rtRelease > 0) {
+              setRtRelease(parseFloat(perf.rtRelease.toFixed(3)));
+            }
+            if (typeof perf.pressDeadStroke === 'number' && perf.pressDeadStroke > 0) {
+              setDeadzone(parseFloat(perf.pressDeadStroke.toFixed(3)));
+            }
+            if (typeof perf.releaseDeadStroke === 'number' && perf.releaseDeadStroke > 0) {
+              setBottomDeadzone(parseFloat(perf.releaseDeadStroke.toFixed(3)));
+            }
+            if (perf.mode !== undefined) {
+              setRtEnabled(perf.mode === 1);
+            }
+            console.log('[SparkLink HID] 已从键盘板载内存回读触发参数同步 UI (' + refKey.id + '):', perf);
+          }
+        }
+      } catch (e) {
+        console.log('回读键盘触发参数跳过', e);
+      }
+
+      // 关键增强：并发回读全键真实硬件轴体电气参数 (axisV2Id)，精准还原每一颗按键安装的真实轴体
+      try {
+        const allKeys = VISUAL_KEY_ORDER.map((k) => {
+          const hw = findHwCoords(k.id);
+          return hw ? { id: k.id, row: hw.row, col: hw.col } : null;
+        }).filter(Boolean);
+        if (allKeys.length > 0) {
+          const allPerf = await read(() => keyboardService.readAllPerformance(allKeys));
+          if (allPerf && Object.keys(allPerf).length > 0) {
+            const detectedSwitches = {};
+            Object.entries(allPerf).forEach(([kId, p]) => {
+              const axis = axisService.resolveAxisByHardwarePerf(p, deviceProfile);
+              if (axis && axis.name) {
+                detectedSwitches[kId] = axis.name;
+              }
+            });
+            if (Object.keys(detectedSwitches).length > 0) {
+              setPerKeySwitches(prev => ({ ...prev, ...detectedSwitches }));
+              console.log('[SparkLink HID] 已成功从硬件回读全键轴体配置:', Object.keys(detectedSwitches).length, '颗');
+            }
+            setPerKeyPerformances(prev => ({ ...prev, ...allPerf }));
+          }
+        }
+      } catch (e) {
+        console.warn('回读全键真实轴体失败略过:', e);
+      }
+    }
+    syncDevice();
+    return () => { active = false; };
+  }, [configReady, device]);
 
   // 只读模式拦截提示：readOnlyGuard 拦截写入时派发 sparklink:readonly-blocked（detail.method），
   // 用户点了没反应会以为坏了，这里弹一条 info toast（节流见上方常量）；卸载时移除监听
@@ -1582,222 +1791,37 @@ export default function App() {
       }
     });
 
-    const unsubscribe = keyboardService.subscribe(async (state) => {
+    const applyServiceState = (state) => {
       setIsConnected(state.connected);
       setReadOnly(state.readOnly === true);
+      setFirmwareState(state.connected ? state.firmwareState : null);
       setDevice(state.device || null);
       if (state.info) setHardwareInfo(state.info);
-      if (state.deviceFeatures) setHardwareFeatures(state.deviceFeatures);
-      if (state.deviceProtocol) setHardwareProtocol(state.deviceProtocol);
+      setHardwareFeatures(state.deviceFeatures ?? null);
+      setHardwareProtocol(state.deviceProtocol ?? null);
       if (state.deviceList && state.deviceList.length > 0) {
         setDiscoveredDevicesList(state.deviceList);
       }
       if (state.profile && !PROFILE_LOCKED) {
         setDeviceProfile(state.profile);
       }
-
-      if (!state.connected || !state.device) {
-        syncedDeviceIdRef.current = null;
-        return;
-      }
-
-      // 关键防抖：同一设备只在首次连接成功时执行一次板载回读，防止频繁重渲染与 USB HID 死锁
-      const devKey = `${state.device.vendorId}:${state.device.productId}`;
-      if (syncedDeviceIdRef.current === devKey) {
-        return;
-      }
-      syncedDeviceIdRef.current = devKey;
-
-      if (state.connected) {
-        // 自动读取星闪键盘出厂硬件参数与 SN 码
-        keyboardService.getHardwareInfo().then((info) => {
-          if (info) setHardwareInfo(info);
-        });
-
-        try {
-          const hwRate = await keyboardService.getRateOfReturn();
-          if (hwRate) {
-            setPollingRate(hwRate);
-          }
-        } catch (e) {
-          console.log('读取键盘回报率跳过', e);
-        }
-
-        // 读取硬件防自显开关状态 (掉电或默认重置为开启状态)
-        try {
-          const hwShake = await keyboardService.getShakeOptimization();
-          if (typeof hwShake === 'boolean') {
-            setAntiGhosting(hwShake);
-          }
-        } catch (e) {
-          console.log('读取防自显状态跳过', e);
-        }
-
-        // 初始硬件参数检测 (回报率与出厂轴体)
-
-        try {
-          // 先尝试从 Esc 键电气配置获取真实板载 axisV2Id 和 axisRangeMax (AE64-MAX 硬件上报 axisV2Id: 12608 -> 天际线轴)
-          const escPerf = await keyboardService.getPerformance(1, 0);
-          if (escPerf && (escPerf.axisV2Id || escPerf.axisRangeMax)) {
-            const detectedAxis = axisService.resolveAxisByHardwarePerf(escPerf, deviceProfile);
-            if (detectedAxis) {
-              console.log('[App] 从硬件 Esc 键检测到当前真实轴体:', detectedAxis.name, detectedAxis.maxTravel);
-              setCurrentAxis(detectedAxis);
-            }
-          } else {
-            const hwAxis = await keyboardService.getDefaultAxis();
-            if (hwAxis && hwAxis.id) {
-              const found = axisService.getAxisById(hwAxis.id);
-              if (found) setCurrentAxis(found);
-            }
-          }
-        } catch (e) {
-          console.log('读取键盘当前轴体略过', e);
-        }
-
-        // 连接后回读板载灯光基础参数 (模式、亮度、速度、开关、色彩)
-        try {
-          const hwLight = await keyboardService.getLightingBase('Keyboard', 'Base', isDoubleLight ? 'DoubleLighting' : 'SingleLighting');
-          if (hwLight && typeof hwLight === 'object') {
-            if (typeof hwLight.mode === 'number') {
-              setLightingMode(hwLight.mode); // 直接使用真实硬件 mode (0~19)
-            }
-            if (typeof hwLight.selectStaticColor === 'number') {
-              setSelectStaticColor(hwLight.selectStaticColor);
-            }
-            if (typeof hwLight.luminance === 'number') {
-              setLightingBrightness(hwLight.luminance);
-            }
-            if (typeof hwLight.speed === 'number') {
-              setLightingSpeed(hwLight.speed);
-            }
-            if (hwLight.direction !== undefined) {
-              const dirNum = (hwLight.direction === 1 || hwLight.direction === 'Backward') ? 1 : 0;
-              setLightingDirection(dirNum);
-            }
-            if (hwLight.open !== undefined) {
-              const rawOpen = hwLight.open;
-              const isTop = rawOpen === 'Open' || rawOpen === 'OpenUp' || rawOpen === 3 || rawOpen === 2 || rawOpen === true;
-              const isBottom = rawOpen === 'Open' || rawOpen === 'OpenDown' || rawOpen === 3 || rawOpen === 1 || rawOpen === true;
-              const isOpen = isTop || isBottom;
-              setIsLightingOn(isOpen);
-              setTopLightEnabled(isTop);
-              setBottomLightEnabled(isBottom);
-            }
-            console.log('[SparkLink HID] 已从板载内存同步灯光参数:', hwLight);
-          }
-        } catch (e) {
-          console.log('读取板载灯光参数跳过', e);
-        }
-
-        // 连接后回读装饰灯/底灯板载参数 (模式、亮度、速度、开关、色彩)
-        try {
-          const hwDecorate = await keyboardService.getLightingBase('Decorate1', 'Base', 'SingleLighting');
-          if (hwDecorate && typeof hwDecorate === 'object') {
-            if (typeof hwDecorate.mode === 'number') {
-              setStripMode(hwDecorate.mode);
-            }
-            if (typeof hwDecorate.selectStaticColor === 'number') {
-              setStripStaticColor(hwDecorate.selectStaticColor);
-            }
-            if (typeof hwDecorate.luminance === 'number') {
-              setStripBrightness(hwDecorate.luminance);
-            }
-            if (typeof hwDecorate.speed === 'number') {
-              setStripSpeed(hwDecorate.speed);
-            }
-            if (hwDecorate.direction !== undefined) {
-              const dirNum = (hwDecorate.direction === 1 || hwDecorate.direction === 'Backward') ? 1 : 0;
-              setStripDirection(dirNum);
-            }
-            if (hwDecorate.open !== undefined) {
-              const isOpen = hwDecorate.open === 'Open' || hwDecorate.open === 3 || hwDecorate.open === true;
-              setStripLightEnabled(isOpen);
-            }
-            console.log('[SparkLink HID] 已从板载内存同步底灯参数:', hwDecorate);
-          }
-        } catch (e) {
-          console.log('读取板载底灯参数跳过', e);
-        }
-
-        // 连接后回读真实硬件按键 (优先 KeyA / KeyW) 的板载触发性能参数，让界面与键盘同步
-        try {
-          const refKey = ACTIVE_LAYOUT.flat().find((k) => k.id === 'KeyA') || ACTIVE_LAYOUT.flat().find((k) => k.id === 'KeyW');
-          if (refKey) {
-            const perf = await keyboardService.getPerformance(refKey.row, refKey.col);
-            if (perf && typeof perf === 'object') {
-              const readAP = (perf.mode === 1 && typeof perf.rtFirstTouch === 'number' && perf.rtFirstTouch > 0)
-                ? perf.rtFirstTouch
-                : perf.normalPress;
-              if (typeof readAP === 'number' && readAP > 0) {
-                setActuationPoint(parseFloat(readAP.toFixed(3)));
-              }
-              if (typeof perf.rtPress === 'number' && perf.rtPress > 0) {
-                setRtPress(parseFloat(perf.rtPress.toFixed(3)));
-              }
-              if (typeof perf.rtRelease === 'number' && perf.rtRelease > 0) {
-                setRtRelease(parseFloat(perf.rtRelease.toFixed(3)));
-              }
-              if (typeof perf.pressDeadStroke === 'number' && perf.pressDeadStroke > 0) {
-                setDeadzone(parseFloat(perf.pressDeadStroke.toFixed(3)));
-              }
-              if (typeof perf.releaseDeadStroke === 'number' && perf.releaseDeadStroke > 0) {
-                setBottomDeadzone(parseFloat(perf.releaseDeadStroke.toFixed(3)));
-              }
-              if (perf.mode !== undefined) {
-                setRtEnabled(perf.mode === 1);
-              }
-              console.log('[SparkLink HID] 已从键盘板载内存回读触发参数同步 UI (' + refKey.id + '):', perf);
-            }
-          }
-        } catch (e) {
-          console.log('回读键盘触发参数跳过', e);
-        }
-
-        // 关键增强：并发回读全键真实硬件轴体电气参数 (axisV2Id)，精准还原每一颗按键安装的真实轴体
-        try {
-          const allKeys = VISUAL_KEY_ORDER.map((k) => {
-            const hw = findHwCoords(k.id);
-            return hw ? { id: k.id, row: hw.row, col: hw.col } : null;
-          }).filter(Boolean);
-          if (allKeys.length > 0) {
-            const allPerf = await keyboardService.readAllPerformance(allKeys);
-            if (allPerf && Object.keys(allPerf).length > 0) {
-              const detectedSwitches = {};
-              Object.entries(allPerf).forEach(([kId, p]) => {
-                const axis = axisService.resolveAxisByHardwarePerf(p, deviceProfile);
-                if (axis && axis.name) {
-                  detectedSwitches[kId] = axis.name;
-                }
-              });
-              if (Object.keys(detectedSwitches).length > 0) {
-                setPerKeySwitches(prev => ({ ...prev, ...detectedSwitches }));
-                console.log('[SparkLink HID] 已成功从硬件回读全键轴体配置:', Object.keys(detectedSwitches).length, '颗');
-              }
-              setPerKeyPerformances(prev => ({ ...prev, ...allPerf }));
-            }
-          }
-        } catch (e) {
-          console.warn('回读全键真实轴体失败略过:', e);
-        }
-      }
-    });
+    };
+    const unsubscribe = keyboardService.subscribe(applyServiceState);
+    if (keyboardService.connected) {
+      applyServiceState({
+        connected: true, readOnly: keyboardService.readOnly, device: keyboardService.device,
+        info: keyboardService.deviceInfo, profile: keyboardService.deviceProfile,
+        firmwareState: keyboardService.getFirmwareState(), deviceList: keyboardService.discoveredDevices,
+        deviceFeatures: keyboardService.deviceFeatures, deviceProtocol: keyboardService.deviceProtocol,
+      });
+    }
 
     // 初始执行一次连接尝试
     keyboardService.autoConnect().catch(() => {});
     refreshAuthorizedDevices(true);
 
-    // 连接后探测灯光区域 (主键盘 + 上下装饰灯带) 与板载配置槽位、双灯状态
-    keyboardService.getLightingAreas().then((areas) => setLightingAreas(areas));
-    keyboardService.isDoubleLighting().then((v) => {
-      if (v === 1) setHardwareIsDoubleLight(true);
-      else if (v === 0) setHardwareIsDoubleLight(false);
-    });
-    refreshBoardConfigs();
-
     // 硬件即插即用原生事件监听
     const onHidChange = () => {
-      syncedDeviceIdRef.current = null;
       refreshAuthorizedDevices(true);
     };
     window.__refreshAuthorizedDevices = refreshAuthorizedDevices;
@@ -1960,7 +1984,8 @@ export default function App() {
       setShowUsb3DriverModal(false);
       return;
     }
-    if (!isConnected) {
+    if (!configReady) {
+      setShowUsb3DriverModal(false);
       return;
     }
 
@@ -1983,15 +2008,18 @@ export default function App() {
     if (!is32kKeyboard) return;
 
     // 异步查询真实硬件驱动状态
+    let active = true;
     keyboardService.getUSBModeStatus().then((usbStatus) => {
+      if (!active) return;
       if (usbStatus && usbStatus.driverStatus === 1 && !usbStatus.needInstallDriver) {
         return; // 专用驱动已安装且正常工作，不打扰用户
       }
       setShowUsb3DriverModal(true);
     }).catch(() => {
-      setShowUsb3DriverModal(true);
+      if (active) setShowUsb3DriverModal(true);
     });
-  }, [currentView, isConnected, deviceProfile?.id, device?.id]);
+    return () => { active = false; };
+  }, [currentView, configReady, deviceProfile?.id, device]);
 
   // 键盘 1u 自适应的观察器挂在 kbWrapRef 这个「回调 ref」里，见上方注释。
   // （旧实现在这里放了 useRef + useEffect，元素未挂载时观察器永远挂不上，已移除。）
@@ -2103,8 +2131,10 @@ export default function App() {
   const [hwKeyCoords, setHwKeyCoords] = useState(null);
 
   useEffect(() => {
-    if (isConnected) {
+    let active = true;
+    if (configReady) {
       keyboardService.getKeyMatrix().then((matrix) => {
+        if (!active) return;
         if (!matrix || !matrix.length) {
           setHwKeyCoords(null);
           return;
@@ -2161,10 +2191,11 @@ export default function App() {
       });
     } else {
       setHwKeyCoords(null);
-      setOverrideLayoutKey(null);
+      if (!isConnected) setOverrideLayoutKey(null);
     }
+    return () => { active = false; };
     // isNexus61xProfile 进依赖：保证「先识别到 61X 档案、后读到矩阵」时上面的判断用的是最新档案
-  }, [isConnected, overrideLayoutKey, VISUAL_KEY_ORDER.length, isNexus61xProfile]);
+  }, [configReady, isConnected, device, overrideLayoutKey, VISUAL_KEY_ORDER.length, isNexus61xProfile]);
 
   // 解析按键的硬件矩阵坐标 (优先经过真机校验的精确行列坐标，支持空格 5 颗独立灯珠，回落动态探针)
   const findHwCoords = useCallback((id) => {
@@ -3002,6 +3033,7 @@ export default function App() {
           </div>
         </div>
       </header>
+      <FirmwareStateBanner firmwareState={firmwareState} />
 
       {/* 视图分发：主页 (DeviceHomeView) vs 设备详情驱动 (Device Driver View) */}
       <ErrorBoundary onReset={() => window.location.reload()} onBackHome={() => setCurrentView('home')}>
@@ -4595,7 +4627,8 @@ export default function App() {
             <MacroTab />
           )}
           {activeTab === 'performance' && (
-            <PerformanceTab 
+            <PerformanceTab
+              configReady={configReady}
               pollingRate={pollingRate} 
               onPollingRateChange={setPollingRate} 
               deviceProfile={deviceProfile}

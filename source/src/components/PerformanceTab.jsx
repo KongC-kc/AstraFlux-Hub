@@ -18,6 +18,7 @@ export default function PerformanceTab({
   pollingRate = 8000, 
   onPollingRateChange,
   deviceProfile,
+  configReady,
   onOpenUsb3Prompt
 }) {
   const { addToast } = useToast();
@@ -90,10 +91,12 @@ export default function PerformanceTab({
 
   // 首次连接时从硬件加载当前性能状态与模式
   useEffect(() => {
-    if (!keyboardService.connected) return;
+    if (!configReady) return;
+    let active = true;
     const fetchBoardPerformance = async () => {
       try {
         const sleepTime = await keyboardService.getLightingSleepTime();
+        if (!active) return;
         if (typeof sleepTime === 'number') {
           setSleepMinutes(sleepTime);
           setNeverSleep(sleepTime === 0);
@@ -101,6 +104,7 @@ export default function PerformanceTab({
       } catch (e) {}
 
       try {
+        if (!active) return;
         const shake = await keyboardService.getShakeOptimization();
         if (typeof shake === 'boolean') {
           setDebounceEnabled(shake);
@@ -108,6 +112,7 @@ export default function PerformanceTab({
       } catch (e) {}
 
       try {
+        if (!active) return;
         const sys = await keyboardService.getSystemType();
         if (sys) {
           setMacModeEnabled(sys === 'MAC');
@@ -115,7 +120,8 @@ export default function PerformanceTab({
       } catch (e) {}
     };
     fetchBoardPerformance();
-  }, [keyboardService.connected]);
+    return () => { active = false; };
+  }, [configReady]);
 
   // 读取已保存的设备偏好设置 (RT稳定性、防误触、Win锁、自适应校准等)
   useEffect(() => {

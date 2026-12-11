@@ -21,6 +21,7 @@ import {
 import { useToast } from './ToastProvider';
 import { macroService, MACRO_MODES } from '../services/macroService';
 import { keyboardService } from '../services/keyboardService';
+import { isFirmwareConfigReady } from '../constants/firmwareRecovery.mjs';
 import { HID_KEYCODES, KEYCODE_LABELS } from '../constants/keycodes';
 
 export default function MacroTab({ onAssignToKey }) {
@@ -56,7 +57,7 @@ export default function MacroTab({ onAssignToKey }) {
     let unmounted = false;
 
     const performInitialSync = async () => {
-      if (initialSyncedRef.current || !keyboardService.connected) return;
+      if (initialSyncedRef.current || !keyboardService.connected || !isFirmwareConfigReady(keyboardService.getFirmwareState())) return;
       initialSyncedRef.current = true;
       try {
         const ok = await macroService.syncFromHardware();

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Check, ChevronDown, ChevronUp, Lock, RotateCcw, ShieldCheck, Trash2, Upload } from 'lucide-react';
 import { useToast } from './ToastProvider';
+import { isFirmwareConfigReady } from '../constants/firmwareRecovery.mjs';
 import { keyboardService } from '../services/keyboardService';
 import {
   Nexus61xSocdV2Error,
@@ -183,12 +184,20 @@ export default function NexusSocdV2Panel({
     };
   }, [keyIndexById, hwKeyCoords, findHwCoords]);
 
-  const appVersion = hardwareInfo?.appVersion ?? firmwareVersion ?? keyboardService.deviceInfo?.appVersion ?? null;
+  const device = keyboardService.device;
+  const firmwareState = keyboardService.getFirmwareState();
+  const configReady = connected && isFirmwareConfigReady(firmwareState);
+  const appVersion = firmwareState?.appVersion ?? hardwareInfo?.appVersion ?? keyboardService.deviceInfo?.appVersion
+    ?? (firmwareVersion?.device === device ? firmwareVersion.appVersion : null);
 
   const client = useMemo(() => {
-    if (!isNexus61x) return null;
+    if (!isNexus61x || !configReady) return null;
     return createNexus61XSocdV2Client({
       send: async (packet, _parseResult, timeout) => {
+        // 一次三键操作可能发送多包；每次都核对会话，避免切换设备后继续发送。
+        if (keyboardService.device !== device || !isFirmwareConfigReady(keyboardService.getFirmwareState())) {
+          throw new Error('设备配置接口不可用');
+        }
         const sdk = keyboardService.sdk;
         if (!sdk || typeof sdk.sendCustomProtocol !== 'function') {
           throw new Error('键盘 SDK 未就绪（设备未连接）');
@@ -200,7 +209,7 @@ export default function NexusSocdV2Panel({
       assertWritable: () => keyboardService.assertWritable?.(),
       resolveKeyId: (row, col) => keyIndexByCoords.get(`${row}:${col}`)?.id ?? null,
     });
-  }, [isNexus61x, appVersion, keyIndexByCoords]);
+  }, [isNexus61x, configReady, device, appVersion, keyIndexByCoords]);
 
   const gate = useMemo(() => (client ? client.getGateState() : null), [client, serviceTick]);
   const isReadOnly = readOnly || !!keyboardService.readOnly;
@@ -221,22 +230,23 @@ export default function NexusSocdV2Panel({
 
   // Firmware version fallback: read it ourselves when App has not (read-only query, no device write).
   useEffect(() => {
-    if (!isNexus61x || !connected || hardwareInfo?.appVersion) return undefined;
+    if (!isNexus61x || !configReady || appVersion) return undefined;
     let cancelled = false;
+    const current = () => !cancelled && keyboardService.device === device && isFirmwareConfigReady(keyboardService.getFirmwareState());
     const applyVersion = (info) => {
-      if (!cancelled && info?.appVersion) setFirmwareVersion(info.appVersion);
+      if (current() && info?.appVersion) setFirmwareVersion({ device, appVersion: info.appVersion });
     };
     keyboardService.getHardwareInfo?.()
       .then(async (info) => {
         applyVersion(info);
         // getHardwareInfo() may return a cached record without appVersion; ask the SDK directly (read-only).
-        if (!info?.appVersion && typeof keyboardService.sdk?.getDevicesInfo === 'function') {
+        if (current() && !info?.appVersion && typeof keyboardService.sdk?.getDevicesInfo === 'function') {
           applyVersion(await keyboardService.sdk.getDevicesInfo());
         }
       })
       .catch(() => {});
     return () => { cancelled = true; };
-  }, [isNexus61x, connected, hardwareInfo?.appVersion]);
+  }, [isNexus61x, configReady, device, appVersion]);
 
   // Persist the draft (slots / behavior / delay) per device scope.
   useEffect(() => {
@@ -458,7 +468,7 @@ export default function NexusSocdV2Panel({
 
   if (!isNexus61x) return null;
 
-  const gateView = gateStatusText(gate);
+  const gateView = connected && !configReady ? { type: 'muted', text: '配置读取已暂停' } : gateStatusText(gate);
   const statusTone = {
     info: 'text-zinc-500 dark:text-zinc-400',
     ok: 'text-emerald-600 dark:text-emerald-400',

@@ -151,6 +151,7 @@ export const NON_WRITE_METHOD_NAMES = Object.freeze([
   'setReadOnly',
   'assertWritable',
   'getDiagnostics',
+  'getFirmwareState', // 仅读取当前会话的固件判定
   '_recordDiagnostics',
   // NEXUS61X 下灯只读能力探测摘要（后台回读并入诊断；只读，不写设备）
   '_probeNexus61xLightingSummary',

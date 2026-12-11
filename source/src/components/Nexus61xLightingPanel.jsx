@@ -4,6 +4,7 @@ import { keyboardService } from '../services/keyboardService';
 import {
   DIRECTION_INDEX, NEXUS61X_LOWER_GRID, Nexus61xLightingError, OPEN_INDEX, REPLY_STATUS,
 } from '../constants/nexus61xLighting.mjs';
+import { isFirmwareConfigReady } from '../constants/firmwareRecovery.mjs';
 import { useToast } from './ToastProvider';
 
 const EXPANDED_KEY = 'sparklink_nexus61x_lighting_expanded';
@@ -81,7 +82,8 @@ function useLightingConnection(isNexus61x) {
     if (!isNexus61x) return;
     function sync(state) {
       setReadOnly(!!state.readOnly);
-      const device = state.connected ? state.device : null;
+      const ready = isFirmwareConfigReady(keyboardService.getFirmwareState());
+      const device = state.connected && ready ? state.device : null;
       if ((live.current?.device ?? null) === device) return;
       live.current = device ? { device } : null;
       setSession(live.current);
@@ -92,7 +94,7 @@ function useLightingConnection(isNexus61x) {
   }, [isNexus61x]);
 
   useEffect(() => {
-    if (!session || live.current !== session) return;
+    if (!session || live.current !== session || !isFirmwareConfigReady(keyboardService.getFirmwareState())) return;
     let active = true;
     async function probeDevice() {
       try {
@@ -107,7 +109,8 @@ function useLightingConnection(isNexus61x) {
   }, [session, live]);
 
   function isCurrent() {
-    return isNexus61x && !!session && live.current === session && keyboardService.connected && keyboardService.device === session.device;
+    return isNexus61x && !!session && live.current === session && keyboardService.connected && keyboardService.device === session.device
+      && isFirmwareConfigReady(keyboardService.getFirmwareState());
   }
   return { session, isCurrent, probe: probe?.session === session ? probe : null, readOnly };
 }
@@ -202,7 +205,7 @@ export default function Nexus61xLightingPanel({ deviceProfile, readOnly: propRea
       <button type="button" aria-expanded={expanded} onClick={toggleExpanded}
         className="flex w-full items-center gap-2 px-3 py-2 text-left">
         <strong>NEXUS61X 双灯</strong>
-        <span>{!session ? '未连接设备' : !probe ? '正在探测下灯能力…' : caps?.dualColorEnabled === true ? '独立配色已启用' : UNCONFIRMED}</span>
+        <span>{!session ? (keyboardService.connected ? '配置读取已暂停' : '未连接设备') : !probe ? '正在探测下灯能力…' : caps?.dualColorEnabled === true ? '独立配色已启用' : UNCONFIRMED}</span>
         {isReadOnly && <span title="只读模式下写入已禁用" className="inline-flex items-center gap-1 rounded bg-amber-500/10 px-1.5 text-amber-600"><Lock size={12} />只读模式</span>}
         {expanded ? <ChevronUp size={14} className="ml-auto" /> : <ChevronDown size={14} className="ml-auto" />}
       </button>

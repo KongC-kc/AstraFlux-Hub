@@ -14,6 +14,7 @@ import {
 } from '../constants/deviceProfiles';
 import { customDeviceRegistry } from './customDeviceRegistry';
 // NEXUS61X 精确身份（VID:PID 0x1CA6:0x6A07 或官方精确型号名），用于设备列表排序与 autoConnect 候选优先级
+import { classifyFirmwareState, isFirmwareConfigReady } from '../constants/firmwareRecovery.mjs';
 import { isNexus61XDevice } from '../constants/nexus61x.mjs';
 // NEXUS61X 下灯（上下灯位独立调色）纯逻辑编解码：真机 `$r` 能力回读确认前不得用于写入
 import {
@@ -275,6 +276,7 @@ class KeyboardService {
     this.device = null;
     this.connected = false;
     this.deviceInfo = null;
+    this.firmwareState = null;
     // 只读模式（首次接触排查用）：URL 参数 ?readonly=1|true|0|false 优先，其次 localStorage，
     // 都没有时取测试版默认值——NEXUS61X 测试版默认开启（FORK_TEST_BUILD），官方口味默认关闭
     this.readOnly = resolveInitialReadOnly({
@@ -333,7 +335,7 @@ class KeyboardService {
 
         // 监听系统插拔事件
         this.sdk.on('usbChange', (data) => {
-          console.log('[SparkLink HID] USB 插拔事件:', data);
+          console.log('[SparkLink HID] USB 插拔事件:', data.type);
           if (data.type === 'disconnect') {
             this._resetDeviceHandle();
             this.emitChange();
@@ -385,6 +387,7 @@ class KeyboardService {
         profile: this.deviceProfile,
         deviceFeatures: this.deviceFeatures,
         deviceProtocol: this.deviceProtocol,
+        firmwareState: this.getFirmwareState(),
         deviceList: this.discoveredDevices || [],
         readOnly: this.readOnly === true,
       })
@@ -414,6 +417,16 @@ class KeyboardService {
     return true;
   }
 
+  getFirmwareState() {
+    return this.firmwareState;
+  }
+
+  // 刚握手的会话也要暂缓配置读取，否则 UI 会在探测前把 SDK 的串行队列填满。
+  get _configReadsBlocked() {
+    if (this.firmwareState) return !isFirmwareConfigReady(this.firmwareState);
+    return this.connected && this._connectionToken !== null;
+  }
+
   // 最近一次连接诊断的脱敏副本（SN 打码，附本次会话被拦截的写入次数）；尚未连接过设备时返回 null
   getDiagnostics() {
     const copy = cloneDiagnostics(this.lastDiagnostics);
@@ -432,6 +445,9 @@ class KeyboardService {
       readOnly: this.readOnly,
       serialNumber: device?.serialNumber ?? this.deviceInfo?.sn,
       connectionSeq: this._connectionSeq,
+    });
+    Object.assign(this.lastDiagnostics, {
+      firmwareRecovery: null, configResponsive: null, reason: null, protocolVersion: null,
     });
     logDiagnostics('连接', this.lastDiagnostics);
     return this.lastDiagnostics;
@@ -495,6 +511,7 @@ class KeyboardService {
   // 物理拔出或主动断开时的重置流程
   _resetDeviceHandle() {
     this.connected = false;
+    this.firmwareState = null;
     this.device = null;
     this.deviceInfo = null;
     this._clearAllSdkQueues();
@@ -689,10 +706,15 @@ class KeyboardService {
           console.warn('[SparkLink HID] 设备物理句柄打开失败 (opened=false)，取消连接状态，等待重试');
           this.connected = false;
           this.device = null;
+          this.firmwareState = null;
+          this.emitChange();
           return false;
         }
 
         this.device = rawDev;
+        this.firmwareState = null;
+        this.deviceProtocol = null;
+        this.deviceFeatures = null;
         this.connected = true;
 
         const chipUsbName = (targetDevice.productName || '').replace(/\0/g, '').trim();
@@ -718,14 +740,18 @@ class KeyboardService {
         this.emitChange();
 
         // 安全超时包装器，防止个别硬件只读指令响应延迟阻塞连接流程
-        const safeQuery = async (fn, timeoutMs = 1200) => {
+        const timedOut = Symbol('probe timeout');
+        const safeQuery = async (fn, timeoutMs = 1200, onTimeout = null) => {
+          let timer;
           try {
             return await Promise.race([
               fn(),
-              new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), timeoutMs)),
+              new Promise((resolve) => { timer = setTimeout(() => resolve(onTimeout), timeoutMs); }),
             ]);
           } catch (e) {
-            return null;
+            return /time\s*out|timed out|超时/i.test(String(e?.message ?? e)) ? onTimeout : null;
+          } finally {
+            clearTimeout(timer);
           }
         };
 
@@ -779,29 +805,50 @@ class KeyboardService {
               console.log('[SparkLink HID] 成功读取键盘硬件芯片参数与出厂 SN 码 (SN 已打码):', maskDeviceInfo(this.deviceInfo));
             }
 
-            // 2. 读取硬件功能特性 (轴体/磁轴/连接方式/灯光等)
-            const features = await safeQuery(async () => {
-              if (typeof this.sdk.getDeviceFeature === 'function') {
-                return await this.sdk.getDeviceFeature();
+            // SDK 每次传输默认最多尝试 3 次。探测由本层计数，避免第二次查询排在第一次的重试之后。
+            const manager = this.sdk.deviceBase?.hidService?.inputReportManager;
+            const retryLimit = manager?.MAX_RETRIES;
+            const probeTimeoutMs = 1050; // SDK 单帧 1000 ms，加 50 ms 让其先结束本次传输
+            let protocol;
+            let features;
+            try {
+              if (info && Number.isInteger(retryLimit)) manager.MAX_RETRIES = 1;
+              const getVersion = this.sdk.getProtocolVersion ?? this.sdk.getDeviceProtocol;
+              protocol = await safeQuery(() => getVersion?.call(this.sdk), probeTimeoutMs);
+              if (stale('getProtocolVersion')) return;
+
+              const readFeature = () => this.sdk.getDeviceFeature?.();
+              features = await safeQuery(readFeature, probeTimeoutMs, timedOut);
+              if (stale('getDeviceFeature')) return;
+              if (info && features === timedOut) {
+                features = await safeQuery(readFeature, probeTimeoutMs, timedOut);
+                if (stale('getDeviceFeature')) return;
               }
-              return null;
-            }, 800);
-            if (stale('getDeviceFeature')) return;
-            if (features) {
-              this.deviceFeatures = features;
-              console.log('[SparkLink HID] 成功读取键盘硬件特性:', this.deviceFeatures);
+            } finally {
+              if (info && Number.isInteger(retryLimit)) manager.MAX_RETRIES = retryLimit;
             }
 
-            // 3. 读取设备协议版本
-            const protocol = await safeQuery(async () => {
-              if (typeof this.sdk.getDeviceProtocol === 'function') {
-                return await this.sdk.getDeviceProtocol();
-              }
-              return null;
-            }, 800);
-            if (stale('getDeviceProtocol')) return;
-            if (protocol) {
-              this.deviceProtocol = protocol;
+            this.deviceProtocol = protocol ?? null;
+            this.firmwareState = Object.freeze(classifyFirmwareState({
+              productId: targetDevice.productId,
+              appVersion: info?.appVersion,
+              runModeVersion: info?.runModeVersion,
+              protocolOk: protocol != null,
+              configResponsive: !(info && features === timedOut),
+            }));
+            const { firmwareRecovery, configResponsive, reason, appVersion } = this.firmwareState;
+            enrichDiagnostics(diagnostics, {
+              firmwareRecovery, configResponsive, reason, appVersion, protocolVersion: this.deviceProtocol,
+            });
+            if (!isFirmwareConfigReady(this.firmwareState)) {
+              enrichDiagnostics(diagnostics, { readback: 'done', readbackStage: 'firmware-probe' });
+              logDiagnostics('回读完成', diagnostics);
+              this.emitChange();
+              return;
+            }
+            if (features && features !== timedOut) {
+              this.deviceFeatures = features;
+              console.log('[SparkLink HID] 成功读取键盘硬件特性:', this.deviceFeatures);
             }
 
             // 4. 动态分析设备能力：读取硬件支持的回报率列表
@@ -950,7 +997,7 @@ class KeyboardService {
 
   // 获取指定按键性能/RT设置
   async getPerformance(row, col) {
-    if (!this.sdk || !this.connected) return null;
+    if (!this.sdk || !this.connected || this._configReadsBlocked) return null;
     try {
       return await this.sdk.getPerformance({ row, col });
     } catch (e) {
@@ -977,12 +1024,14 @@ class KeyboardService {
   // AE64-MAX 实测：row 0 为空行，有效行从 row=1 开始 (14/14/13/14/9 = 64 键)
   // 必须注意：SDK 返回的 k.col 是浮点视觉X偏移(如 3.75, 11.75, 13.5)，真实电气列下标是数组索引 colIndex (0~20)！
   async getKeyMatrix() {
-    if (!this.sdk || !this.connected) return null;
+    if (!this.sdk || !this.connected || this._configReadsBlocked) return null;
     try {
       if (typeof this.sdk.getKeyLayoutStyle !== 'function') return null;
       const allKeys = [];
       let emptyStreak = 0;
+      const token = this._connectionToken;
       for (let row = 0; row < 21; row++) {
+        if (!this.connected || token !== this._connectionToken) return null;
         let res;
         try {
           res = await this.sdk.getKeyLayoutStyle({ row });
@@ -1022,10 +1071,13 @@ class KeyboardService {
 
   // 批量回读所有按键的性能配置 (axisV2Id, AP, RT, 死区)
   async readAllPerformance(keys) {
+    if (this._configReadsBlocked) return null;
     if (!this.sdk || !this.connected || !Array.isArray(keys) || keys.length === 0) return {};
     const results = {};
     const chunkSize = 10;
+    const token = this._connectionToken;
     for (let i = 0; i < keys.length; i += chunkSize) {
+      if (!this.connected || token !== this._connectionToken) return null;
       const chunk = keys.slice(i, i + chunkSize);
       await Promise.all(chunk.map(async (k) => {
         try {
@@ -1197,7 +1249,7 @@ class KeyboardService {
 
   // 实时读取键盘物理灯光矩阵 (通过官方 SDK getLightingCustom 权威读取硬件当前 LED 实际 RGB 矩阵)
   async getLightingCustom(area = 'Keyboard', rows = 6, cols = 21) {
-    if (!this.sdk || !this.connected) return null;
+    if (!this.sdk || !this.connected || this._configReadsBlocked) return null;
     try {
       if (typeof this.sdk.getLightingCustom === 'function') {
         const matrix = await this.sdk.getLightingCustom({ area, rows, cols });
@@ -1213,7 +1265,7 @@ class KeyboardService {
 
   // 实时读取装饰灯带/底灯物理矩阵 (通过官方 SDK getDecorate1Custom 或 getLightingCustom)
   async getDecorateCustom(area = 'Decorate1', rows = 2, cols = 17) {
-    if (!this.sdk || !this.connected) return null;
+    if (!this.sdk || !this.connected || this._configReadsBlocked) return null;
     try {
       if (typeof this.sdk.getDecorate1Custom === 'function') {
         const matrix = await this.sdk.getDecorate1Custom({ area, rows, cols });
@@ -1235,7 +1287,7 @@ class KeyboardService {
 
   // 读取指定坐标的高级键配置 (对齐官方 SDK getHigherKey)
   async getHigherKey({ row, col }) {
-    if (!this.sdk || !this.connected) return null;
+    if (!this.sdk || !this.connected || this._configReadsBlocked) return null;
     try {
       if (typeof this.sdk.getHigherKey === 'function') {
         const res = await this.sdk.getHigherKey({ row, col });
@@ -1249,11 +1301,14 @@ class KeyboardService {
 
   // 批量扫描/读取当前键盘所有已配置的高级键 (对齐星闪官网 getHighLevelKeys 机制)
   async loadAllHigherKeys(flatKeys = []) {
+    if (this._configReadsBlocked) return null;
     if (!this.sdk || !this.connected) return {};
     const result = {};
     const visited = new Set();
     try {
+      const token = this._connectionToken;
       for (const k of flatKeys) {
+        if (!this.connected || token !== this._connectionToken) return null;
         const row = k.row !== undefined ? k.row : k.rIdx;
         const col = k.col !== undefined ? k.col : k.cIdx;
         if (row === undefined || col === undefined) continue;
@@ -1507,6 +1562,7 @@ class KeyboardService {
 
   // 防抖/防自显优化开关 (读取硬件真实状态)
   async getShakeOptimization() {
+    if (this._configReadsBlocked) return null;
     if (!this.sdk || !this.connected) return true;
     try {
       if (typeof this.sdk.getShakeOptimizationSwitch === 'function') {
@@ -1542,7 +1598,7 @@ class KeyboardService {
   // ---------- 板载配置切换 (官方 Config1~Config4 四槽位) ----------
   // 读取板载配置列表 { total, list }
   async getBoardConfigList() {
-    if (!this.sdk || !this.connected) return null;
+    if (!this.sdk || !this.connected || this._configReadsBlocked) return null;
     try {
       if (typeof this.sdk.getConfigList === 'function') {
         return await this.sdk.getConfigList();
@@ -1555,7 +1611,7 @@ class KeyboardService {
 
   // 读取当前激活的板载配置 (返回 'Config1'~'Config4' 或原始值)
   async getCurrentBoardConfig() {
-    if (!this.sdk || !this.connected) return null;
+    if (!this.sdk || !this.connected || this._configReadsBlocked) return null;
     try {
       if (typeof this.sdk.getConfig === 'function') {
         return await this.sdk.getConfig();
@@ -1582,11 +1638,13 @@ class KeyboardService {
 
   // 从键盘硬件读取 4 个板载槽位的名称 (与官网驱动完全互通)
   async getBoardConfigNames() {
-    if (!this.sdk || !this.connected) return null;
+    if (!this.sdk || !this.connected || this._configReadsBlocked) return null;
     const names = {};
     try {
       if (typeof this.sdk.getConfigName === 'function') {
+        const token = this._connectionToken;
         for (let i = 0; i < 4; i++) {
+          if (!this.connected || token !== this._connectionToken) return null;
           try {
             const rawName = await this.sdk.getConfigName(i);
             if (typeof rawName === 'string' && rawName.trim()) {
@@ -1706,7 +1764,7 @@ class KeyboardService {
   // 获取键盘支持的轴体列表 (官方 SDK 硬件探针接口 ServiceKeyboard.getAxisList)
   // 返回 { hasAxisSetting: boolean, axisList: number[] }
   async getAxisList() {
-    if (!this.sdk || !this.connected) return null;
+    if (!this.sdk || !this.connected || this._configReadsBlocked) return null;
     try {
       if (typeof this.sdk.getAxisList === 'function') {
         const res = await this.sdk.getAxisList();
@@ -1727,7 +1785,7 @@ class KeyboardService {
 
   // 获取当前默认轴体
   async getDefaultAxis() {
-    if (!this.sdk || !this.connected) return null;
+    if (!this.sdk || !this.connected || this._configReadsBlocked) return null;
     try {
       if (typeof this.sdk.getDefaultAxis === 'function') {
         return await this.sdk.getDefaultAxis();
@@ -1753,7 +1811,7 @@ class KeyboardService {
 
   // 获取指定行校准状态 (Calibration)
   async getCalibrationStatus(row = 0) {
-    if (!this.sdk || !this.connected) return null;
+    if (!this.sdk || !this.connected || this._configReadsBlocked) return null;
     try {
       if (typeof this.sdk.getCalibrationStatus === 'function') {
         return await this.sdk.getCalibrationStatus({ row });
@@ -1768,7 +1826,7 @@ class KeyboardService {
 
   // 获取指定行 ADC 霍尔电压原始读数采样
   async getADCSample(row = 0) {
-    if (!this.sdk || !this.connected) return null;
+    if (!this.sdk || !this.connected || this._configReadsBlocked) return null;
     try {
       if (typeof this.sdk.getADC === 'function') {
         return await this.sdk.getADC({ row });
@@ -1786,7 +1844,7 @@ class KeyboardService {
 
   // 获取指定行实时行程读数 (Route)
   async getRoute(row = 0) {
-    if (!this.sdk || !this.connected) return null;
+    if (!this.sdk || !this.connected || this._configReadsBlocked) return null;
     try {
       if (typeof this.sdk.getRoute === 'function') {
         return await this.sdk.getRoute({ row });
@@ -1801,7 +1859,7 @@ class KeyboardService {
 
   // 获取指定行按键状态
   async getKeyStatus(row = 0) {
-    if (!this.sdk || !this.connected) return null;
+    if (!this.sdk || !this.connected || this._configReadsBlocked) return null;
     try {
       if (typeof this.sdk.getKeyStatus === 'function') {
         return await this.sdk.getKeyStatus({ row });
@@ -1816,7 +1874,7 @@ class KeyboardService {
 
   // 获取当前灯光参数 (从键盘板载内存读取)
   async getLightingBase(area = 'Keyboard', config = 'Base', lamp = 'SingleLighting') {
-    if (!this.sdk || !this.connected) return null;
+    if (!this.sdk || !this.connected || this._configReadsBlocked) return null;
     try {
       if (typeof this.sdk.getLightingBase === 'function') {
         const res = await this.sdk.getLightingBase({ area, config, lamp });
@@ -1906,6 +1964,7 @@ class KeyboardService {
 
   // 探测键盘灯光区域 (主键盘 + 上下装饰灯带)，返回 [{ index, count, rows, cols }]
   async getLightingAreas() {
+    if (this._configReadsBlocked) return null;
     if (!this.sdk || !this.connected) return [];
     try {
       if (typeof this.sdk.getLightingArea !== 'function') return [];
@@ -1920,7 +1979,7 @@ class KeyboardService {
   // 探测是否单键双灯设计 (AE64-MAX 为上下双灯珠)
   // 返回 1 = 双灯，0 = 单灯；失败返回 null
   async isDoubleLighting() {
-    if (!this.sdk || !this.connected) return null;
+    if (!this.sdk || !this.connected || this._configReadsBlocked) return null;
     try {
       if (typeof this.sdk.getDoubleLighting !== 'function') return null;
       const res = await this.sdk.getDoubleLighting();
@@ -1940,6 +1999,7 @@ class KeyboardService {
 
   // 只读双灯能力探测摘要（供后台回读并入诊断；只读，绝不触发任何写）
   async _probeNexus61xLightingSummary() {
+    if (this._configReadsBlocked) return null;
     let isDoubleLighting = null;
     let areas = [];
     let lowerLampCapabilities = null;
@@ -1958,7 +2018,7 @@ class KeyboardService {
 
   // 读取下灯能力（`Qr t=1 n=5` → parseCapabilities）。失败返回 null。
   async getNexus61xLightingCapabilities() {
-    if (!this.sdk || !this.connected) return null;
+    if (!this.sdk || !this.connected || this._configReadsBlocked) return null;
     try {
       if (typeof this.sdk.sendCustomProtocol !== 'function') return null;
       const request = buildLowerLampQuery({ lamp: LAMP_UPPER, sub: SUBF_CAPABILITIES });
@@ -1972,7 +2032,7 @@ class KeyboardService {
 
   // 读取下灯 base（`Qr t=2 n=0`）→ { open, mode, luminance, speed, direction, selectStaticColor }。失败返回 null。
   async getLowerLightingBase() {
-    if (!this.sdk || !this.connected) return null;
+    if (!this.sdk || !this.connected || this._configReadsBlocked) return null;
     try {
       if (typeof this.sdk.sendCustomProtocol !== 'function') return null;
       const request = buildLowerLampQuery({ lamp: LAMP_LOWER, sub: SUBF_BASE });
@@ -1986,7 +2046,7 @@ class KeyboardService {
 
   // 读取下灯 palette（`Qr t=2 n=1`）→ 8 色 [{R,G,B}]。失败返回 null。
   async getLowerLightingPalette() {
-    if (!this.sdk || !this.connected) return null;
+    if (!this.sdk || !this.connected || this._configReadsBlocked) return null;
     try {
       if (typeof this.sdk.sendCustomProtocol !== 'function') return null;
       const request = buildLowerLampQuery({ lamp: LAMP_LOWER, sub: SUBF_PALETTE });
@@ -2000,7 +2060,7 @@ class KeyboardService {
 
   // 读取下灯色偏校正（`Qr t=2 n=2`）→ {R,G,B}。失败返回 null。
   async getLowerLightingCorrection() {
-    if (!this.sdk || !this.connected) return null;
+    if (!this.sdk || !this.connected || this._configReadsBlocked) return null;
     try {
       if (typeof this.sdk.sendCustomProtocol !== 'function') return null;
       const request = buildLowerLampQuery({ lamp: LAMP_LOWER, sub: SUBF_CORRECTION });
@@ -2014,7 +2074,7 @@ class KeyboardService {
 
   // 读取下灯逐灯自定义包（`Qr t=2 n=3`，packet 0..5）→ 14 色 [{R,G,B,isCustom}]。失败返回 null。
   async getLowerLightingSaved(packet = 0) {
-    if (!this.sdk || !this.connected) return null;
+    if (!this.sdk || !this.connected || this._configReadsBlocked) return null;
     try {
       if (typeof this.sdk.sendCustomProtocol !== 'function') return null;
       const request = buildLowerLampQuery({ lamp: LAMP_LOWER, sub: SUBF_SAVED, packet });
@@ -2172,7 +2232,7 @@ class KeyboardService {
 
   // 获取当前回报率 (Hz，如 8000, 4000)
   async getRateOfReturn() {
-    if (!this.sdk || !this.connected) return null;
+    if (!this.sdk || !this.connected || this._configReadsBlocked) return null;
     try {
       if (typeof this.sdk.getRateOfReturn === 'function') {
         const res = await this.sdk.getRateOfReturn();
@@ -2188,7 +2248,7 @@ class KeyboardService {
 
   // 获取硬件 USB 模式状态 (mode: 0=USB2.0, 1=USB3.0_8K, 2=USB3.0_16K, 3=USB3.0_32K; driverStatus: 0=未安装, 1=已安装)
   async getUSBModeStatus() {
-    if (!this.sdk || !this.connected) return null;
+    if (!this.sdk || !this.connected || this._configReadsBlocked) return null;
     try {
       if (typeof this.sdk.getUSBModeStatus === 'function') {
         const res = await this.sdk.getUSBModeStatus();
@@ -2205,7 +2265,7 @@ class KeyboardService {
 
   // 获取板载存储的 USB 模式与回报率
   async getUSBModeStored() {
-    if (!this.sdk || !this.connected) return null;
+    if (!this.sdk || !this.connected || this._configReadsBlocked) return null;
     try {
       if (typeof this.sdk.getUSBModeStored === 'function') {
         return await this.sdk.getUSBModeStored();
@@ -2241,6 +2301,7 @@ class KeyboardService {
       }
     } catch (e) {}
     this.connected = false;
+    this.firmwareState = null;
     this.device = null;
     this.isConnecting = false;
     this.emitChange();
@@ -2260,6 +2321,7 @@ class KeyboardService {
     } catch (e) {}
 
     this.connected = false;
+    this.firmwareState = null;
     this.device = null;
     this.isConnecting = false;
     this.emitChange();
@@ -2398,7 +2460,7 @@ class KeyboardService {
 
   // 获取灯光休眠时间 (分钟)
   async getLightingSleepTime() {
-    if (!this.sdk || !this.connected) return null;
+    if (!this.sdk || !this.connected || this._configReadsBlocked) return null;
     try {
       if (typeof this.sdk.getLightingSleepTime === 'function') {
         return await this.sdk.getLightingSleepTime();
@@ -2428,7 +2490,7 @@ class KeyboardService {
 
   // 获取系统模式 ('WIN' | 'MAC')
   async getSystemType() {
-    if (!this.sdk || !this.connected) return null;
+    if (!this.sdk || !this.connected || this._configReadsBlocked) return null;
     try {
       if (typeof this.sdk.getSystemType === 'function') {
         return await this.sdk.getSystemType();
@@ -2467,7 +2529,7 @@ class KeyboardService {
   // 获取完整硬件参数 (含出厂 SN 码、固件版本、PCB 版本、板载 ID、特性)
   async getHardwareInfo() {
     if (this.deviceInfo && (this.deviceInfo.name || this.deviceInfo.sn)) return this.deviceInfo;
-    if (!this.sdk || !this.connected) return null;
+    if (!this.sdk || !this.connected || this._configReadsBlocked) return null;
     try {
       if (typeof this.sdk.getDevicesInfo === 'function') {
         const info = await this.sdk.getDevicesInfo();
@@ -2493,7 +2555,7 @@ class KeyboardService {
 
   // 获取宏空间信息 (组数与容量)
   async getMacroSpaceInfo() {
-    if (!this.sdk || !this.connected) return null;
+    if (!this.sdk || !this.connected || this._configReadsBlocked) return null;
     try {
       if (typeof this.sdk.getMacroSpaceInfo === 'function') {
         return await this.sdk.getMacroSpaceInfo();
@@ -2506,7 +2568,7 @@ class KeyboardService {
 
   // 获取单个宏的模式元数据
   async getMacroMode(macroId = 0) {
-    if (!this.sdk || !this.connected) return null;
+    if (!this.sdk || !this.connected || this._configReadsBlocked) return null;
     try {
       if (typeof this.sdk.getMacroMode === 'function') {
         return await this.sdk.getMacroMode({ macroId });
@@ -2540,7 +2602,7 @@ class KeyboardService {
 
   // 分包读取宏动作数据 (单包最多 15 个动作)
   async getMacroData({ macroId, offset = 0 }) {
-    if (!this.sdk || !this.connected) return null;
+    if (!this.sdk || !this.connected || this._configReadsBlocked) return null;
     try {
       if (typeof this.sdk.getMacroData === 'function') {
         return await this.sdk.getMacroData({ macroId, offset });
@@ -2670,11 +2732,13 @@ class KeyboardService {
 
   // 从单片机硬件完整读取全部 M0~M15 宏数据（严格串行 + 时序保护，避免并发导致 WebHID 丢失响应）
   async getMacroAllData(total = 16) {
-    if (!this.sdk || !this.connected) return null;
+    if (!this.sdk || !this.connected || this._configReadsBlocked) return null;
     try {
       console.log(`[SparkLink HID] 正在从单片机串行读取全部 M0~M${total - 1} 快捷指令数据...`);
       const list = [];
+      const token = this._connectionToken;
       for (let macroId = 0; macroId < total; macroId++) {
+        if (!this.connected || token !== this._connectionToken) return null;
         try {
           const modeInfo = await this.sdk.getMacroMode({ macroId });
           const actNum = modeInfo?.actNum || 0;
@@ -2682,6 +2746,7 @@ class KeyboardService {
           const rawActions = [];
           if (chunksCount > 0) {
             for (let offset = 0; offset < chunksCount; offset++) {
+              if (!this.connected || token !== this._connectionToken) return null;
               const cr = await this.sdk.getMacroData({ macroId, offset });
               if (cr && Array.isArray(cr.macros)) {
                 rawActions.push(...cr.macros);
