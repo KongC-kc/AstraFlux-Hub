@@ -647,7 +647,7 @@ test('service: a status-code error from the device surfaces as Nexus61xLightingE
   }
 });
 
-test('service: thin upper/lower per-key custom wrappers call the public SDK methods', async (t) => {
+test('service: per-key custom wrappers call the public SDK methods (upper goes through the 6×21 address space)', async (t) => {
   const server = await getViteServer(t);
   if (!server) return;
   const { keyboardService } = await server.ssrLoadModule('/src/services/keyboardService.js');
@@ -663,7 +663,11 @@ test('service: thin upper/lower per-key custom wrappers call the public SDK meth
     const data = Array.from({ length: 6 }, () => Array.from({ length: 14 }, () => ({ R: 0, G: 0, B: 0, isCustom: false })));
     assert.equal(await keyboardService.setNexus61xUpperCustomLighting(data), true);
     assert.equal(await keyboardService.setNexus61xLowerCustomLightingDirectDrive(data, { rows: 6, cols: 14 }), true);
-    assert.deepEqual(customCalls[0], { area: 'Keyboard', protocol: 'Custom', data });
+    // 上灯：逻辑 6×14 先放进设备的 6×21 灯位地址空间（地址 = 行×21+列），再交给 SDK
+    const blank = { R: 0, G: 0, B: 0, isCustom: false };
+    assert.deepEqual(customCalls[0].area, 'Keyboard');
+    assert.deepEqual(customCalls[0].protocol, 'Custom');
+    assert.deepEqual(customCalls[0].data, Array.from({ length: 6 }, (_, r) => [...data[r], ...Array(7).fill(blank)]));
     assert.deepEqual(directCalls[0], [{ area: 'Keyboard', protocol: 'DirectDrive', data }, { rows: 6, cols: 14 }]);
   } finally {
     await keyboardService.closeDevice();

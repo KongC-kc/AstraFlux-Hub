@@ -25,8 +25,10 @@ import {
   LAMP_RW_READ,
   LAMP_RW_WRITE,
   NEXUS61X_LOWER_GRID,
+  NEXUS61X_UPPER_ADDRESS,
   SUBF_DISPLAY,
   buildAuraCommand,
+  buildUpperAddressMatrix,
   parseAuraReply,
   decodeDualColorState,
   Nexus61xLightingError,
@@ -47,6 +49,7 @@ import {
   encodePalette,
   parseCapabilities,
   parseLowerLampReply,
+  sliceUpperAddressMatrix,
 } from '../constants/nexus61xLighting.mjs';
 // 只读防护（纯逻辑，不依赖 SDK）：显式写方法清单 + 守卫安装 + 只读开关取值 + 连接诊断 + 会话令牌
 import {
@@ -2329,24 +2332,44 @@ class KeyboardService {
     }
     if (await this.applyNexus61xLowerSolidColor(lowerSlot) === false) return false;
     current();
+    // 逻辑灯位矩阵（行 = 电气行 0..5，列 = 电气列槽位 0..13）；写入时由 setNexus61xUpperCustomLighting 放进 6×21 地址空间。
     const matrix = Array.from({ length: caps.rows }, () => Array.from({ length: caps.cols }, () => ({ ...upperSlot })));
     if (!await this.setNexus61xUpperCustomLighting(matrix)) return false;
     current();
     return { dualColorEnabled: true, lowerPackets: caps.packets, upper: true };
   }
 
-  // 上灯每键自定义颜色（走公开 SDK setLightingCustom）薄封装；data 为 rows×cols 二维 {R,G,B,isCustom} 数组。
-  // 真机验证项：setLightingCustom 返回 9 个分包 Promise 数组时需 await Promise.all（照抄现有 setCustomKeyLighting）。
+  // 上灯每键自定义颜色（走公开 SDK setLightingCustom）。
+  // data 为逻辑灯位矩阵：行 = 按键电气行（1..5，第 0 行没有键），列 = 电气列槽位（≤14），每格 {R,G,B,isCustom}。
+  // 真机验证（固件 0.0.8.0）：设备灯位地址空间固定 6×21（地址 = 行×21+列），必须先放进地址空间再交给 SDK；
+  // SDK 固定发 9 个包、并发发送，且异常时把 Error 对象当返回值，所以既要等全部包，也要把 Error 视为失败。
   async setNexus61xUpperCustomLighting(data) {
     this.assertWritable('setNexus61xUpperCustomLighting');
     if (!this.sdk || !this.connected || this._configReadsBlocked) return false;
     try {
+      if (!Array.isArray(data) || !Array.isArray(data[0])) throw new TypeError('上灯灯位矩阵必须是二维数组');
       if (typeof this.sdk.setLightingCustom !== 'function') return false;
-      const res = await this.sdk.setLightingCustom({ area: 'Keyboard', protocol: 'Custom', data });
-      return Array.isArray(res) ? !(await Promise.all(res)).includes(false) : res !== false;
+      const res = await this.sdk.setLightingCustom({ area: 'Keyboard', protocol: 'Custom', data: buildUpperAddressMatrix(data) });
+      const packets = Array.isArray(res) ? await Promise.all(res) : [res];
+      return packets.length > 0 && packets.every(r => r != null && r !== false && !(r instanceof Error));
     } catch (e) {
       console.error('[SparkLink HID] NEXUS61X 上灯每键自定义颜色写入失败:', e);
       return false;
+    }
+  }
+
+  // 读回上灯逐键颜色并按 21 列步幅换回 6×14 逻辑灯位矩阵（仅读取，可在只读模式使用）；读不到或维度不符返回 null。
+  async getNexus61xUpperCustomLighting() {
+    if (!this.sdk || !this.connected || this._configReadsBlocked) return null;
+    try {
+      if (typeof this.sdk.getLightingCustom !== 'function') return null;
+      const address = NEXUS61X_UPPER_ADDRESS;
+      const matrix = await this.sdk.getLightingCustom({ area: 'Keyboard', rows: address.rows, cols: address.cols });
+      if (!Array.isArray(matrix) || matrix.length !== address.rows) return null;
+      if (!Array.isArray(matrix[0]) || matrix[0].length !== address.cols) return null;
+      return sliceUpperAddressMatrix(matrix);
+    } catch (e) {
+      return null;
     }
   }
 

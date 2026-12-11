@@ -604,3 +604,51 @@ export function decodeDisplayPacket(bytes56) {
   }
   return colors;
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 上灯逐键颜色的灯位地址（走公开 SDK setLightingCustom / getLightingCustom）
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * 上灯灯位地址空间固定为 6 行 × 21 列（官方驱动给主键盘写逐键颜色时固定用 `Ne = {rows:6, cols:21}`）。
+ * SDK 把矩阵摊平后每 15 个灯位一包、固定发 9 包；异常时把 Error 对象当作返回值。
+ *
+ * NEXUS61X 真机验证（固件 0.0.8.0）：
+ * - 地址 = 行 × 21 + 列；灯位行号 = 按键电气行号（1..5，第 0 行没有键），列号 = 电气列槽位。
+ * - 每行只有前 14 列有灯，后 7 列写入不生效、读回为黑。
+ * - 直接把设备上报的 6×14 摊平只会填到地址空间的前 4 行（表现为最下面两排不变色）。
+ */
+export const NEXUS61X_UPPER_ADDRESS = Object.freeze({ rows: 6, cols: 21, slots: 126, slotsPerPacket: 15, packets: 9 });
+
+const EMPTY_UPPER_SLOT = Object.freeze({ R: 0, G: 0, B: 0, isCustom: false });
+
+function cloneUpperSlot(slot) {
+  if (!slot || typeof slot !== 'object') return { ...EMPTY_UPPER_SLOT };
+  return { R: slot.R | 0, G: slot.G | 0, B: slot.B | 0, isCustom: slot.isCustom === true };
+}
+
+/**
+ * 把逻辑灯位矩阵（行 = 电气行，列 = 电气列槽位）放进 6×21 地址空间。
+ * 超出矩阵范围的位置写「非自定义」的黑色；传入 6×21 时等价于逐格复制。
+ */
+export function buildUpperAddressMatrix(
+  data,
+  { rows = data?.length ?? 0, cols = data?.[0]?.length ?? 0, address = NEXUS61X_UPPER_ADDRESS } = {},
+) {
+  return Array.from({ length: address.rows }, (_, r) =>
+    Array.from({ length: address.cols }, (_, c) =>
+      (r < rows && c < cols ? cloneUpperSlot(data[r][c]) : { ...EMPTY_UPPER_SLOT })));
+}
+
+/**
+ * 从 SDK 读回的地址空间数据里按 21 列步幅取回 rows×cols 的逻辑灯位矩阵。
+ * `matrix` 可以是任意 rows×cols 分组（SDK 只是按请求的行列数重新切分，摊平顺序不变）。
+ */
+export function sliceUpperAddressMatrix(
+  matrix,
+  { rows = NEXUS61X_LOWER_GRID.rows, cols = NEXUS61X_LOWER_GRID.cols, address = NEXUS61X_UPPER_ADDRESS } = {},
+) {
+  const flat = Array.isArray(matrix) ? matrix.flat() : [];
+  return Array.from({ length: rows }, (_, r) =>
+    Array.from({ length: cols }, (_, c) => cloneUpperSlot(flat[r * address.cols + c])));
+}

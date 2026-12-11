@@ -3,6 +3,7 @@ import { after, before, beforeEach, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'vite';
 import { WRITE_METHOD_NAMES, NON_WRITE_METHOD_NAMES } from '../src/services/readOnlyGuard.mjs';
+import { buildUpperAddressMatrix, sliceUpperAddressMatrix } from '../src/constants/nexus61xLighting.mjs';
 
 // 真实 service + 内存固件。写应答可以回显成功，但不一定已保存。
 let server, service, sdk, frames, upper, saved, flags, intercept;
@@ -134,16 +135,53 @@ test('lower solid and clear verify each saved row in read/write/read order', asy
   }
 });
 
-test('composite verifies switch and lower rows before sending the 6×14 upper matrix', async () => {
+test('composite verifies switch and lower rows before sending the upper matrix in the 6×21 address space', async () => {
   const result = await service.applyNexus61xDualColorSolid({ upperColor: color, lowerColor: { R: 127, G: 8, B: 40 } });
   assert.deepEqual(result, { dualColorEnabled: true, lowerPackets: 6, upper: true });
   assert.deepEqual(frames.map(signature), [[1, 6, 5, 0], [2, 5, 0, 0], [1, 5, 0, 0], ...lowerSequence]);
   assert.deepEqual([...saved[5].slice(-4)], [40, 8, 127, 255]);
   assert.equal(upper.length, 1);
-  assert.deepEqual(upper[0].data, Array(6).fill(Array(14).fill({ ...color, isCustom: true })));
+  const blank = { R: 0, G: 0, B: 0, isCustom: false };
+  assert.deepEqual(upper[0].data, Array.from({ length: 6 }, () => [...Array(14).fill({ ...color, isCustom: true }), ...Array(7).fill(blank)]));
+  // 最底排（地址行 5）首格在摊平后的第 106 个灯位：超出 6×14 摊平的 84 个，真机上这正是「下面两排不变色」的原因。
+  assert.deepEqual(upper[0].data.flat()[105], { ...color, isCustom: true });
   frames.length = 0;
   await service.applyNexus61xDualColorSolid({ upperColor: color, lowerColor: color, enableDualColor: false });
   assert.deepEqual(frames.map(signature), [[1, 6, 5, 0], ...lowerSequence]);
+});
+
+test('an Error packet result fails the upper write like a false one', async () => {
+  flags[5] = 1;
+  sdk.setLightingCustom = async () => [Promise.resolve(new Error('timeout')), Promise.resolve(true)];
+  assert.equal(await service.applyNexus61xDualColorSolid({ upperColor: color, lowerColor: color }), false);
+  sdk.setLightingCustom = async () => new Error('sync failure');
+  assert.equal(await service.setNexus61xUpperCustomLighting([[color]]), false);
+  assert.equal(await service.setNexus61xUpperCustomLighting(null), false);
+});
+
+test('upper address helpers use a 21-column stride and the getter slices the 6×21 readback', async () => {
+  const custom = { ...color, isCustom: true };
+  const blank = { R: 0, G: 0, B: 0, isCustom: false };
+  // 逻辑 6×14：只在最底排首格（电气行 5、列 0）放自定义色
+  const logical = Array.from({ length: 6 }, (_, r) => Array.from({ length: 14 }, (_, c) => (r === 5 && c === 0 ? custom : blank)));
+  const address = buildUpperAddressMatrix(logical);
+  assert.equal(address.length, 6);
+  assert.ok(address.every(row => row.length === 21));
+  assert.deepEqual(address.flat().flatMap((s, i) => (s.isCustom ? [i] : [])), [105]);
+  assert.deepEqual(sliceUpperAddressMatrix(address), logical);
+  assert.deepEqual(sliceUpperAddressMatrix(address.flat()), logical, '分组方式不影响取回结果');
+  const small = buildUpperAddressMatrix([[custom, { ...custom, isCustom: 'yes' }, null]]);
+  assert.deepEqual(small[0].slice(0, 3), [custom, { ...color, isCustom: false }, blank], 'isCustom 只认严格的 true');
+  assert.deepEqual(small[0].slice(3), Array(18).fill(blank));
+  assert.deepEqual(small[5], Array(21).fill(blank));
+
+  sdk.getLightingCustom = async ({ area, rows, cols }) => { assert.deepEqual([area, rows, cols], ['Keyboard', 6, 21]); return address; };
+  assert.deepEqual(await service.getNexus61xUpperCustomLighting(), logical);
+  sdk.getLightingCustom = async () => [[{ R: 1 }]];
+  assert.equal(await service.getNexus61xUpperCustomLighting(), null);
+  service.readOnly = true;
+  sdk.getLightingCustom = async () => address;
+  assert.deepEqual(await service.getNexus61xUpperCustomLighting(), logical, '只读模式仍可读回');
 });
 
 test('a failed upper SDK packet prevents a successful composite summary', async () => {

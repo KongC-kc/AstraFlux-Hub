@@ -146,6 +146,7 @@ export const NON_WRITE_METHOD_NAMES = Object.freeze([
   'getLowerLightingDisplay',
   'getLowerLightingState',
   'getNexus61xDualColorState',
+  'getNexus61xUpperCustomLighting',
   'getNexus61xBottomSync',
   'getNexus61xFnHint',
   'loadAllHigherKeys',
